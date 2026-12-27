@@ -38,11 +38,10 @@ let package = Package(
 //        .package(path: "../../../../local/RemotePairingKit")
     ],
     targets: [
-         .binaryTarget(
-             name: "IDevice",
-             url: "https://github.com/SideStore/idevice/releases/download/v0.1.68-ss-3e55c84/idevice-xcframework-v0.1.68-ss-3e55c84.zip#DeviceGateway",
-             checksum: "445702d53942597deb4cdec2c4122d16a3f4ac124ce26cd75b68dab3dad92416"
-         ),
+        .binaryTarget(
+            name: "IDevice",
+            path: "IDevice.xcframework"
+        ),
 //        .binaryTarget(
 //            name: "IDevice",
 //            path: "../../../../local/idevice/swift/IDevice.xcframework"

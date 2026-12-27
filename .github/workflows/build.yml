@@ -20,6 +20,52 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Cache IDevice.xcframework (with location_simulation)
+        id: cache-idevice
+        uses: actions/cache@v4
+        with:
+          path: Dependencies/Minimuxer/DeviceGateway/IDevice.xcframework
+          key: idevice-xcframework-3e55c84-locsim-ios-arm64-v1
+
+      - name: Install Rust toolchain (on IDevice cache miss)
+        if: steps.cache-idevice.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Build IDevice.xcframework with location_simulation (SideStore/idevice@3e55c84)
+        if: steps.cache-idevice.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+
+          rm -rf /tmp/idevice-src
+          git clone --depth 1 --branch v0.1.68-ss-3e55c84 --recurse-submodules --shallow-submodules https://github.com/SideStore/idevice.git /tmp/idevice-src
+          cd /tmp/idevice-src/ffi
+          BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            cargo build --release --target aarch64-apple-ios --features "obfuscate location_simulation"
+
+          cd /tmp/idevice-src
+          LIB_PATH="target/aarch64-apple-ios/release/libidevice_ffi.a"
+          cp ffi/idevice.h swift/include/idevice.h
+
+          echo "Verifying location_simulation FFI symbols in $LIB_PATH..."
+          for sym in _location_simulation_new _location_simulation_set _location_simulation_clear _location_simulation_free _lockdown_location_simulation_connect _remote_server_connect_rsd _tunnel_create_rppairing_with_options _idevice_init_logger; do
+            if ! nm -gU "$LIB_PATH" | grep -q " ${sym}$"; then
+              echo "ERRORE: simbolo FFI mancante: $sym"
+              exit 1
+            fi
+          done
+          echo "Tutti i simboli FFI verificati con successo."
+
+          OUT_XCF="$GITHUB_WORKSPACE/Dependencies/Minimuxer/DeviceGateway/IDevice.xcframework"
+          rm -rf "$OUT_XCF"
+          xcodebuild -create-xcframework \
+            -library "$LIB_PATH" \
+            -headers swift/include \
+            -output "$OUT_XCF"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -30,7 +76,11 @@ jobs:
             echo "ERRORE: Dependencies/Minimuxer/Package.swift non trovato!"
             exit 1
           fi
-          echo "Minimuxer trovato in $GITHUB_WORKSPACE/Dependencies/Minimuxer"
+          if [ ! -d "$GITHUB_WORKSPACE/Dependencies/Minimuxer/DeviceGateway/IDevice.xcframework" ]; then
+            echo "ERRORE: IDevice.xcframework non trovato!"
+            exit 1
+          fi
+          echo "Minimuxer e IDevice.xcframework pronti."
 
       - name: Generate Xcode Project
         run: xcodegen generate
@@ -57,7 +107,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/xcodebuild.log || {
               echo "=== XCODEBUILD ERRORS ==="
-              grep -n -C 3 "error:" build/xcodebuild.log | tail -n 120 || true
+              grep -n -C 3 "error:\|Undefined symbols" build/xcodebuild.log | tail -n 120 || true
               exit 1
             }
 
