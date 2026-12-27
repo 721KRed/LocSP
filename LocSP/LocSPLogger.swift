@@ -376,8 +376,28 @@ final class LocSPLogger: @unchecked Sendable {
         guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else {
             return "(nessun log nativo Rust disponibile)"
         }
-        let allLines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        let redacted = Self.redactSensitiveRustLog(text)
+        let allLines = redacted.components(separatedBy: .newlines).filter { !$0.isEmpty }
         return allLines.suffix(maxLines).joined(separator: "\n")
+    }
+
+    private static func redactSensitiveRustLog(_ text: String) -> String {
+        // Redact multi-line byte arrays printed by Rust debug logging for sensitive pairing keys
+        let sensitiveKeys = ["private_key", "RootPrivateKey", "HostPrivateKey", "EscrowBag"]
+        var output = text
+        for key in sensitiveKeys {
+            let pattern = "\"\(key)\"\\s*:\\s*Data\\(\\[[\\s\\S]*?\\]\\)"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                let range = NSRange(output.startIndex..., in: output)
+                output = regex.stringByReplacingMatches(
+                    in: output,
+                    options: [],
+                    range: range,
+                    withTemplate: "\"\(key)\": Data([<REDACTED>])"
+                )
+            }
+        }
+        return output
     }
 
     private func appVersionString() -> String {

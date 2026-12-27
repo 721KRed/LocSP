@@ -10,7 +10,8 @@ struct PairingSettingsView: View {
     @State private var showingFileImporter = false
     @State private var draftMode: DeviceConnectionMode = .localVPN
     @State private var draftOverrideIP = ""
-    @State private var draftRemoteIP = "10.7.0.1"
+    @State private var draftRemoteIP = "10.7.0.2"
+    @State private var draftRemotePairingPort = ""
     @State private var showDeleteConfirm = false
     @State private var showClearLogsConfirm = false
     @State private var selectedLogItem: IdentifiableLogURL?
@@ -39,6 +40,9 @@ struct PairingSettingsView: View {
                 draftMode = locationManager.connectionMode
                 draftOverrideIP = locationManager.overridePeerIp
                 draftRemoteIP = locationManager.remoteServerIp
+                draftRemotePairingPort = locationManager.customRemotePairingPort > 0
+                    ? String(locationManager.customRemotePairingPort)
+                    : ""
                 reloadLogFiles()
             }
             .sheet(isPresented: $showingFileImporter) {
@@ -215,7 +219,7 @@ struct PairingSettingsView: View {
         } header: {
             Text("Pairing Wireless Senza PC")
         } footer: {
-            Text("Usa lo stesso servizio Bonjour (_remotepairing-pairable-host._tcp) di SideStore per generare un file RemotePairing direttamente sul dispositivo (ove supportato da iOS).")
+            Text("Richiede Wi-Fi attiva, Modalità Sviluppatore ON e permesso Rete Locale. Avvia lo stesso host Bonjour (_remotepairing-pairable-host._tcp) di SideStore per generare un file RemotePairing senza PC (se hai già i file di pairing importati sopra, non serve ripeterlo).")
         }
     }
 
@@ -232,25 +236,78 @@ struct PairingSettingsView: View {
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
             } else {
-                TextField("IP Server Remoto (es. 10.7.0.1)", text: $draftRemoteIP)
+                TextField("IP Server Remoto (es. 10.7.0.2)", text: $draftRemoteIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
             }
 
+            TextField("Porta RemotePairing (vuoto = auto Bonjour / 49152)", text: $draftRemotePairingPort)
+                .keyboardType(.numberPad)
+                .autocorrectionDisabled()
+
             Button {
+                let parsedPort = UInt16(draftRemotePairingPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 locationManager.saveConnectionSettings(
                     mode: draftMode,
                     overridePeerIp: draftOverrideIP,
-                    remoteServerIp: draftRemoteIP
+                    remoteServerIp: draftRemoteIP,
+                    customRemotePairingPort: parsedPort
                 )
             } label: {
                 Label("Salva e Verifica Connessione", systemImage: "checkmark.shield")
                     .fontWeight(.semibold)
             }
+
+            Button {
+                locationManager.scanBonjourRemotePairingPorts()
+            } label: {
+                HStack {
+                    Label("Cerca Porta Bonjour (_remotepairing._tcp)", systemImage: "bonjour")
+                    Spacer()
+                    if locationManager.isScanningBonjour {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(locationManager.isScanningBonjour)
+
+            if !locationManager.discoveredBonjourServices.isEmpty {
+                ForEach(locationManager.discoveredBonjourServices) { svc in
+                    Button {
+                        draftRemotePairingPort = String(svc.port)
+                        locationManager.saveConnectionSettings(
+                            mode: draftMode,
+                            overridePeerIp: draftOverrideIP,
+                            remoteServerIp: draftRemoteIP,
+                            customRemotePairingPort: svc.port
+                        )
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(svc.name)
+                                    .font(.caption)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.primary)
+                                if !svc.hostName.isEmpty {
+                                    Text(svc.hostName)
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(":\(svc.port)")
+                                .font(.caption.monospaced())
+                                .fontWeight(.bold)
+                                .foregroundColor(.accentColor)
+                        }
+                    }
+                }
+            }
         } header: {
             Text("Tunnel VPN / Dati Mobili / Rete")
         } footer: {
-            Text("Funziona sia in Wi-Fi che su Dati Mobili (4G/5G) con LocalDevVPN/StosVPN attivo. Lascia 'Override Peer IP' vuoto per il rilevamento automatico; se il tuo operatore usa solo IPv6 o una VPN personalizzata puoi impostare 10.7.0.1.")
+            Text("Usa sempre 'LocalDevVPN / StosVPN' con 'Override Peer IP' vuoto per usare LocSP sullo stesso iPhone (sia in Wi-Fi che su 4G/5G: LocalDevVPN rileva automaticamente il peer, es. 10.7.0.2; 'Server Remoto' serve solo per un altro dispositivo). Mantieni 'Protocollo Attivo' su 'Automatico (SideStore)' per la ricerca automatica della porta RemotePairing via Bonjour con fallback automatico a Lockdown (62078).")
         }
     }
 

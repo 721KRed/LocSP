@@ -426,7 +426,7 @@ struct ContentView: View {
     private var pairingSummarySubtitle: String {
         if let peer = locationManager.detectedPeerIP {
             let ddiText = locationManager.isDDIMounted ? "DDI attivo" : "DDI auto"
-            return "\(locationManager.networkTransportLabel) • \(peer) • \(ddiText)"
+            return "\(locationManager.networkTransportLabel) • \(peer):\(locationManager.activeServicePort) • \(ddiText)"
         }
         if locationManager.hasAnyPairingFile {
             return "\(locationManager.networkTransportLabel) • Attiva LocalDevVPN / StosVPN"

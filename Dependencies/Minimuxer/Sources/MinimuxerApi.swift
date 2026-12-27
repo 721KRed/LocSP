@@ -188,6 +188,14 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
         deviceProvider.gateway
     }
 
+    public var currentServicePort: UInt16 {
+        deviceProvider.gateway.servicePort
+    }
+
+    public func port(for protocolType: PairingProtocol) -> UInt16 {
+        deviceProvider.gateway.getPort(for: protocolType)
+    }
+
     // singleton
     public static let shared: Minimuxer = {
         createInstance(
@@ -228,7 +236,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
             self.deviceProvider.setGateway(newGateway)
         }
 
-        if let newPort = params.remotePairingPort, newPort != Self.currentRemotePairingPort {
+        if let newPort = params.remotePairingPort {
             Self.currentRemotePairingPort = newPort
             self.gateway.setPort(newPort, for: .rppairing)
         }
@@ -501,4 +509,5 @@ public typealias PairingProtocol = MinimuxerCommon.PairingProtocol
 public typealias PairingFileParser = MinimuxerCommon.PairingFileParser
 public typealias PairingFile = MinimuxerCommon.PairingFile
 public typealias PairingError = MinimuxerCommon.PairingError
+public typealias NetworkUtils = MinimuxerCommon.NetworkUtils
 
