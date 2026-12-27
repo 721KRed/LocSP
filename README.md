@@ -42,8 +42,8 @@ Dopo il pairing iniziale, LocSP funziona interamente **on-device senza computer*
 
 ### Passaggio A — Ottenere il file `.ipa` di LocSP
 
-1. Apri la repository su GitHub e vai nella scheda **Actions**.
-2. Seleziona l'ultima esecuzione completata del workflow **`Build LocSP IPA (Native Minimuxer + SideStore Pairing)`** (oppure avvialo manualmente con **Run workflow**).
+1. Apri la repository su GitHub e vai nella scheda **Releases**.
+2. Seleziona l'ultima versione disponibile.
 3. Scarica l'artifact **`LocSP-IPA`** ed estrai il file **`LocSP-unsigned.ipa`**.
 4. Trasferisci `LocSP-unsigned.ipa` sul tuo iPhone (tramite AirDrop, iCloud Drive o l'app **File**).
 
@@ -103,7 +103,7 @@ Se preferisci usare l'app ufficiale **WireGuard** al posto di LocalDevVPN:
 
 ---
 
-## 3. Processo di Pairing (Metodo SideStore)
+## 3. Processo di Pairing 
 
 LocSP utilizza esattamente gli stessi file di pairing di SideStore (`PairingFile_RemoteRP.plist` per RemotePairing e `PairingFile_Lockdown.plist` per Lockdown).
 
@@ -188,7 +188,7 @@ Su iOS recente, quando il Wi-Fi è spento e i Dati Mobili sono attivi, il daemon
 - **Pulsante ↻**: forza un nuovo controllo di connessione e stato DDI.
 - **Guida rapida 4G/5G**: compare automaticamente quando sei su soli Dati Mobili e non ancora connesso.
 
-#### 2. File di Pairing (Metodo SideStore)
+#### 2. File di Pairing 
 - **Stato RemotePairing / Lockdown**: mostra quali file di pairing sono presenti nei documenti dell'app.
 - **Importa File di Pairing SideStore**: apre il selettore File di iOS per importare `.plist`, `.rppairing` o `.mobiledevicepairing`.
 - **Protocollo Attivo**:
