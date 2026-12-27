@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Minimuxer
 
 struct DiscoveredBonjourService: Identifiable, Hashable, Sendable {
@@ -6,13 +7,14 @@ struct DiscoveredBonjourService: Identifiable, Hashable, Sendable {
     let type: String
     let hostName: String
     let port: UInt16
+    let addresses: [String]
 
     var id: String { "\(type):\(name):\(port)" }
 }
 
-/// Discovers dynamic iOS RemotePairing (`_remotepairing._tcp.`) ports over Bonjour,
-/// matching SideStore's `resolveServicePort` / Network Discovery behavior when iOS
-/// shifts `remotepairingd` off default port 49152.
+/// Discovers dynamic iOS RemotePairing (`_remotepairing._tcp.`) ports AND resolved IPv4/IPv6
+/// addresses over Bonjour, matching SideStore's Network Discovery behavior when iOS shifts
+/// `remotepairingd` off default port 49152 or exposes it over specific local interfaces.
 final class BonjourPortDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
     private let serviceType: String
     private let domain: String
@@ -70,13 +72,78 @@ final class BonjourPortDiscovery: NSObject, NetServiceBrowserDelegate, NetServic
         }
         resolvingServices.removeAll()
 
-        let results = Array(Set(discovered)).sorted {
+        // Merge services with the same (type, name, port) keeping all unique resolved addresses
+        var merged: [String: DiscoveredBonjourService] = [:]
+        for item in discovered {
+            if let existing = merged[item.id] {
+                var allAddrs = existing.addresses
+                for addr in item.addresses where !allAddrs.contains(addr) {
+                    allAddrs.append(addr)
+                }
+                merged[item.id] = DiscoveredBonjourService(
+                    name: existing.name,
+                    type: existing.type,
+                    hostName: existing.hostName.isEmpty ? item.hostName : existing.hostName,
+                    port: existing.port,
+                    addresses: allAddrs
+                )
+            } else {
+                merged[item.id] = item
+            }
+        }
+
+        let results = Array(merged.values).sorted {
             if $0.port != $1.port { return $0.port < $1.port }
             return $0.name < $1.name
         }
         let cont = continuation
         continuation = nil
         cont?.resume(returning: results)
+    }
+
+    private static func extractAddresses(from service: NetService) -> [String] {
+        guard let rawAddresses = service.addresses else { return [] }
+        var ipv4List: [String] = []
+        var ipv6Global: [String] = []
+        var ipv6LinkLocal: [String] = []
+
+        for data in rawAddresses {
+            guard data.count >= MemoryLayout<sockaddr>.size else { continue }
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                let family = base.assumingMemoryBound(to: sockaddr.self).pointee.sa_family
+                if family == UInt8(AF_INET), data.count >= MemoryLayout<sockaddr_in>.size {
+                    var sin = base.assumingMemoryBound(to: sockaddr_in.self).pointee
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !ipv4List.contains(ip) { ipv4List.append(ip) }
+                    }
+                } else if family == UInt8(AF_INET6), data.count >= MemoryLayout<sockaddr_in6>.size {
+                    var sin6 = base.assumingMemoryBound(to: sockaddr_in6.self).pointee
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        var ip = String(cString: buf)
+                        let isLinkLocal = ip.lowercased().hasPrefix("fe80:")
+                        if isLinkLocal && sin6.sin6_scope_id != 0 {
+                            var ifBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+                            if if_indextoname(sin6.sin6_scope_id, &ifBuf) != nil {
+                                ip += "%\(String(cString: ifBuf))"
+                            } else {
+                                ip += "%\(sin6.sin6_scope_id)"
+                            }
+                        }
+                        if isLinkLocal {
+                            if !ipv6LinkLocal.contains(ip) { ipv6LinkLocal.append(ip) }
+                        } else {
+                            if !ipv6Global.contains(ip) { ipv6Global.append(ip) }
+                        }
+                    }
+                }
+            }
+        }
+
+        return ipv4List + ipv6Global + ipv6LinkLocal
     }
 
     // MARK: - NetServiceBrowserDelegate
@@ -96,14 +163,20 @@ final class BonjourPortDiscovery: NSObject, NetServiceBrowserDelegate, NetServic
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         guard sender.port > 0, sender.port <= Int(UInt16.max) else { return }
+        let addrs = Self.extractAddresses(from: sender)
         let entry = DiscoveredBonjourService(
             name: sender.name,
             type: sender.type,
             hostName: sender.hostName ?? "",
-            port: UInt16(sender.port)
+            port: UInt16(sender.port),
+            addresses: addrs
         )
         discovered.append(entry)
-        LocSPLogger.shared.log(.info, category: "Bonjour", "Risolto \(entry.type) '\(entry.name)' host=\(entry.hostName) port=\(entry.port)")
+        LocSPLogger.shared.log(
+            .info,
+            category: "Bonjour",
+            "Risolto \(entry.type) '\(entry.name)' host=\(entry.hostName) port=\(entry.port) addrs=[\(addrs.joined(separator: ", "))]"
+        )
     }
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {

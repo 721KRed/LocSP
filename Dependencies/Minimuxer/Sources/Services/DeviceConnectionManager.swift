@@ -30,6 +30,8 @@ actor DeviceConnectionManager {
     var isDerivedPeerIpReachable = false
     var overridePeerIp: String?
     var isOverridePeerIpReachable = false
+    var fallbackEndpointIp: String?
+    var isFallbackEndpointReachable = false
 
     // remote server params
     var remoteServerIp: String?
@@ -117,6 +119,8 @@ actor DeviceConnectionManager {
                 let lastOverrideIp = overridePeerIp
                 let lastIsDerivedPeerIpReachable = isDerivedPeerIpReachable
                 let lastIsOverridePeerIpReachable = isOverridePeerIpReachable
+                let lastFallbackEndpointIp = fallbackEndpointIp
+                let lastIsFallbackEndpointReachable = isFallbackEndpointReachable
                 // set new states
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
                 
@@ -130,15 +134,28 @@ actor DeviceConnectionManager {
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
                 isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+
+                // Tier 2 fallback: only probe Bonjour-resolved IPs, utun self-IP (for reversed
+                // LocalDevVPN Device/Tunnel IP settings), and direct loopback if Tier 1 VPN peers failed.
+                if isDerivedPeerIpReachable || isOverridePeerIpReachable {
+                    fallbackEndpointIp = nil
+                    isFallbackEndpointReachable = false
+                } else {
+                    let fb = await resolveFallbackEndpoint(from: interfacesCache)
+                    fallbackEndpointIp = fb
+                    isFallbackEndpointReachable = (fb != nil)
+                }
             
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
                 let isReportedIpUnchanged = lastReportedPeer == reportedPeerIp
+                let isFallbackUnchanged = lastFallbackEndpointIp == fallbackEndpointIp && lastIsFallbackEndpointReachable == isFallbackEndpointReachable
                 let isProtocolUnchanged = lastPairingProtocol == currentProtocol && lastServicePort == currentPort
                 if lastConnectionMode == connectionMode &&
                     isProtocolUnchanged &&
                     lastInterfacesCache == interfacesCache &&
                     isOverrideIpUnchanged && isDerivedIpUnchanged && isReportedIpUnchanged &&
+                    isFallbackUnchanged &&
                     lastIsDerivedPeerIpReachable == isDerivedPeerIpReachable &&
                     lastIsOverridePeerIpReachable == isOverridePeerIpReachable
                 {
@@ -152,9 +169,9 @@ actor DeviceConnectionManager {
                 // NOTE: we do not alter user configured remote override peer IP
                 connectionConfigCache?.setTunnelIfaceIp(vpnIface?.interfaceAddresses.v4.first?.host)
                 connectionConfigCache?.setTunnelIfaceSubnetMask(vpnIface?.interfaceAddresses.v4.first?.mask)
-                connectionConfigCache?.setTunnelPeerIp(derivedPeerIp)
+                connectionConfigCache?.setTunnelPeerIp(derivedPeerIp ?? fallbackEndpointIp)
                 connectionConfigCache?.setTunnelPeerSubnetMask(derivedPeerSubnetMask)
-                connectionConfigCache?.setTunnelPeerReachable(isDerivedPeerIpReachable)
+                connectionConfigCache?.setTunnelPeerReachable(isDerivedPeerIpReachable || isFallbackEndpointReachable)
                 connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
                 // clear auto discovered reachability state
                 connectionConfigCache?.setRemoteReachable(false)
@@ -170,6 +187,7 @@ actor DeviceConnectionManager {
                   • probable-vpn derived peer mask: \(derivedPeerSubnetMask ?? "nil")
                   • override peer IP: \(overridePeerIp ?? "nil")
                   • override peer reachable: \(isOverridePeerIpReachable)
+                  • fallback endpoint IP: \(fallbackEndpointIp ?? "nil") (reachable: \(isFallbackEndpointReachable))
                 
                 """)
                 return true
@@ -251,6 +269,40 @@ actor DeviceConnectionManager {
         }
 
         return (nil, nil, false)
+    }
+
+    private func resolveFallbackEndpoint(from interfaces: Set<NetInfo>) async -> String? {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func add(_ ip: String?) {
+            guard let ip = ip?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty, !seen.contains(ip) else { return }
+            seen.insert(ip)
+            candidates.append(ip)
+        }
+
+        // 1. Extra dynamic candidates (e.g., Bonjour-resolved _remotepairing._tcp. IPv4/IPv6 addresses)
+        for ip in connectionConfigCache?.getExtraCandidateIps?() ?? [] {
+            add(ip)
+        }
+
+        // 2. utun interface IPv4 itself (in case LocalDevVPN Device/Tunnel IP are reversed)
+        for tunnel in Self.resolveCandidateTunnels(from: interfaces) {
+            for addr in tunnel.interfaceAddresses.v4 {
+                add(addr.host)
+            }
+        }
+
+        // 3. Direct local loopback (only succeeds if iOS daemon accepts loopback on this port)
+        add("127.0.0.1")
+        add("::1")
+
+        for candidate in candidates {
+            if await tcpProbe(candidate) {
+                debugLog("[minimuxer] [iface] Tier-2 fallback endpoint reachable: \(candidate):\(gateway.servicePort)")
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {

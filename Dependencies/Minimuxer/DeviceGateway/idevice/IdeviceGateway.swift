@@ -250,9 +250,13 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             
             var cleanIp = ip
             if let scopeRange = cleanIp.range(of: "%") {
-                let ifaceName = String(cleanIp[scopeRange.upperBound...])
+                let scopeToken = String(cleanIp[scopeRange.upperBound...])
                 cleanIp = String(cleanIp[..<scopeRange.lowerBound])
-                addr6.sin6_scope_id = if_nametoindex(ifaceName)
+                if let numericIdx = UInt32(scopeToken) {
+                    addr6.sin6_scope_id = numericIdx
+                } else {
+                    addr6.sin6_scope_id = if_nametoindex(scopeToken)
+                }
             } else if cleanIp.lowercased().hasPrefix("fe80:") {
                 let en0Idx = if_nametoindex("en0")
                 if en0Idx != 0 {

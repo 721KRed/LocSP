@@ -118,15 +118,30 @@ final internal class Mounter {
         }
     }
 
-    private func getOrDownload(url: URL, localURL: URL) async throws -> Data {
-        if FileManager.default.fileExists(atPath: localURL.path) {
-            return try Data(contentsOf: localURL)
+    private func getOrDownload(url: URL, localURL: URL, minBytes: Int = 1) async throws -> Data {
+        if FileManager.default.fileExists(atPath: localURL.path),
+           let cached = try? Data(contentsOf: localURL),
+           cached.count >= minBytes {
+            return cached
         }
+        try? FileManager.default.removeItem(at: localURL)
         verboseLog("[minimuxer] Downloading \(localURL.lastPathComponent) (cellular enabled)...")
         let data = try await downloadData(from: url)
+        guard data.count >= minBytes else {
+            let msg = "Downloaded \(localURL.lastPathComponent) too small (\(data.count) bytes, expected >= \(minBytes))"
+            debugLog("[minimuxer] ERROR: \(msg)")
+            throw MinimuxerError.downloadImage(msg)
+        }
         try data.write(to: localURL, options: .atomic)
         verboseLog("[minimuxer] Saved \(localURL.lastPathComponent) (\(data.count) bytes)")
         return data
+    }
+
+    func preDownloadPost17Image(docsPath: String) async throws {
+        let path = docsPath.hasPrefix("file://") ? String(docsPath.dropFirst(7)) : docsPath
+        let dmgDocsPath = (path.hasSuffix("/") ? String(path.dropLast()) : path) + "/DMG"
+        try FileManager.default.createDirectory(atPath: dmgDocsPath, withIntermediateDirectories: true)
+        _ = try await loadPost17Image(dmgDocsPath: dmgDocsPath)
     }
 
     private func loadPre17Image(iosVersion: String, dmgDocsPath: String) async throws -> (Data, Data) {
@@ -198,9 +213,9 @@ final internal class Mounter {
             throw MinimuxerError.downloadImage("Invalid post-17 DDI URLs configured")
         }
 
-        let imageData = try await getOrDownload(url: imgURL, localURL: dir.appendingPathComponent("Image.dmg"))
-        let trustcacheData = try await getOrDownload(url: tcURL, localURL: dir.appendingPathComponent("Image.dmg.trustcache"))
-        let manifestData = try await getOrDownload(url: mftURL, localURL: dir.appendingPathComponent("BuildManifest.plist"))
+        let imageData = try await getOrDownload(url: imgURL, localURL: dir.appendingPathComponent("Image.dmg"), minBytes: 1_000_000)
+        let trustcacheData = try await getOrDownload(url: tcURL, localURL: dir.appendingPathComponent("Image.dmg.trustcache"), minBytes: 64)
+        let manifestData = try await getOrDownload(url: mftURL, localURL: dir.appendingPathComponent("BuildManifest.plist"), minBytes: 1_000)
 
         return (imageData, trustcacheData, manifestData)
     }

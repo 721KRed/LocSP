@@ -107,6 +107,11 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 verboseLog("[minimuxer] [net] retrieve the first uTun vpn interface info")
                 let overrideIp = await manager.overridePeerIp
                 let isOverridden = !(overrideIp ?? "").isEmpty
+                let isOverrideReachable = await manager.isOverridePeerIpReachable
+                let derivedIp = await manager.derivedPeerIp
+                let isDerivedReachable = await manager.isDerivedPeerIpReachable
+                let fallbackIp = await manager.fallbackEndpointIp
+                let isFallbackReachable = await manager.isFallbackEndpointReachable
 
                 if let info = await manager.vpnIface {
                     verboseLog("""
@@ -119,28 +124,27 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                       • destinationGatewayIPs: [\(info.destinationGatewayIPs.map { $0.description }.joined(separator: ", "))]
                     
                     """)
+                }
 
-                    let effectiveIp = await isOverridden
-                            ? (manager.isOverridePeerIpReachable ? overrideIp : nil)            // when override active, we don't question user intent
-                            : (manager.isDerivedPeerIpReachable ? manager.derivedPeerIp : nil)  // only if not overriden, we try to use auto discovered
-                    let effectivePeer = isOverridden ? "overridePeer" : "derivedPeerIp"
-
-                    if let peer = effectiveIp {
-                        verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(effectivePeer)'")
-                        await self.endpoint.update(peer)
-                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
-                    } else {
-                        verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                        await self.endpoint.clear()
-                        self.proxyServer.notifyDeviceDetached()
+                let selected: (label: String, ip: String)? = {
+                    if isOverridden, let overrideIp, isOverrideReachable {
+                        return ("overridePeer", overrideIp)
                     }
+                    if isDerivedReachable, let derivedIp {
+                        return ("derivedPeerIp", derivedIp)
+                    }
+                    if isFallbackReachable, let fallbackIp {
+                        return ("fallbackEndpoint", fallbackIp)
+                    }
+                    return nil
+                }()
 
-                } else if isOverridden, let overrideIp, await manager.isOverridePeerIpReachable {
-                    verboseLog("[minimuxer] [net] no IPv4-only uTun matched, using reachable overridePeer: '\(overrideIp)'")
-                    await self.endpoint.update(overrideIp)
-                    self.proxyServer.notifyDeviceAttached(tunnelPeerIp: overrideIp)
+                if let selected {
+                    verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(selected.label)' -> \(selected.ip)")
+                    await self.endpoint.update(selected.ip)
+                    self.proxyServer.notifyDeviceAttached(tunnelPeerIp: selected.ip)
                 } else {
-                    verboseLog("[minimuxer] [net] no local VPN interface detected")
+                    verboseLog("[minimuxer] [net] no reachable VPN or fallback endpoint detected")
                     await self.endpoint.clear()
                     self.proxyServer.notifyDeviceDetached()
                 }

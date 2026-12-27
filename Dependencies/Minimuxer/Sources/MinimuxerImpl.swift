@@ -138,13 +138,14 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             
             case .localVPN:
                 let uTunPresent = net.isUTunAvailable
-                if !uTunPresent {
+                let hasActiveEndpoint = await self.endpoint.isInitialized
+                if !uTunPresent && !hasActiveEndpoint {
                     debugLog("[minimuxer] minimuxer not ready: no utun interface found")
                     return .failure(.noVPN("No utun interface detected — LocalDevVPN is not connected"))
                 }
 
                 // check iKEv2 too if in lockdown mode and ios >= 26.4
-                if self.gateway.pairingFileType != .rppairing && !net.isIKEv2IPSecAvailable {
+                if self.gateway.pairingFileType != .rppairing && !net.isIKEv2IPSecAvailable && !hasActiveEndpoint {
                     if #available(iOS 26.4, *) {
                         debugLog("[minimuxer] minimuxer not ready: no ipsec interface (required for lockdown on iOS 26.4+)")
                         return .failure(.invalidVPN("utun is present but no ipsec/IKEv2 interface found — LocalDevVPN may not support the lockdown protocol on iOS 26.4+"))
@@ -412,6 +413,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 $0.mountTask = task
             }
             return try await task.value
+        }
+    }
+
+    func preDownloadDDI(docsPath: String) async throws(MinimuxerError) {
+        try await runWithChecks("while pre-downloading DDI", catchAll: { .downloadImage($0) }) {
+            try await self.mounter.preDownloadPost17Image(docsPath: docsPath)
         }
     }
 

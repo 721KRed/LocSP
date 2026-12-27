@@ -16,6 +16,8 @@ struct PairingSettingsView: View {
     @State private var showClearLogsConfirm = false
     @State private var selectedLogItem: IdentifiableLogURL?
     @State private var savedLogFiles: [URL] = []
+    @State private var isExportingDiag = false
+    @State private var wireGuardConfigURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -43,6 +45,8 @@ struct PairingSettingsView: View {
                 draftRemotePairingPort = locationManager.customRemotePairingPort > 0
                     ? String(locationManager.customRemotePairingPort)
                     : ""
+                locationManager.refreshDDICacheStatus()
+                wireGuardConfigURL = locationManager.exportWireGuardConfigFile()
                 reloadLogFiles()
             }
             .sheet(isPresented: $showingFileImporter) {
@@ -119,6 +123,19 @@ struct PairingSettingsView: View {
                     .font(.caption)
                     .fontWeight(.semibold)
                     .foregroundColor(.secondary)
+            }
+
+            if locationManager.isCellularOnlyWithoutWifi && !locationManager.connectionHealth.isReady {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Connessione su 4G/5G (stile LocationLab)", systemImage: "airplane.circle.fill")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(.orange)
+                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. In LocalDevVPN imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (e lascia Override Peer IP vuoto qui).\n3. Con LocalDevVPN attivo e Wi-Fi spento, attiva Modalità Aereo per 3 secondi, torna qui finché diventa verde, poi disattiva Modalità Aereo. In alternativa usa WireGuard + EMProxy.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
             }
         }
     }
@@ -235,6 +252,21 @@ struct PairingSettingsView: View {
                 TextField("Override Peer IP (opzionale, vuoto = auto)", text: $draftOverrideIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
+                if !draftOverrideIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        draftOverrideIP = ""
+                        let parsedPort = UInt16(draftRemotePairingPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        locationManager.saveConnectionSettings(
+                            mode: draftMode,
+                            overridePeerIp: "",
+                            remoteServerIp: draftRemoteIP,
+                            customRemotePairingPort: parsedPort
+                        )
+                    } label: {
+                        Label("Ripristina Override IP (Auto)", systemImage: "arrow.counterclockwise")
+                            .font(.caption)
+                    }
+                }
             } else {
                 TextField("IP Server Remoto (es. 10.7.0.2)", text: $draftRemoteIP)
                     .keyboardType(.numbersAndPunctuation)
@@ -294,6 +326,12 @@ struct PairingSettingsView: View {
                                         .font(.caption2.monospaced())
                                         .foregroundColor(.secondary)
                                 }
+                                if !svc.addresses.isEmpty {
+                                    Text(svc.addresses.joined(separator: ", "))
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
                             }
                             Spacer()
                             Text(":\(svc.port)")
@@ -304,15 +342,57 @@ struct PairingSettingsView: View {
                     }
                 }
             }
+
+            Toggle(isOn: Binding(
+                get: { locationManager.isEMProxyEnabled },
+                set: { locationManager.setEMProxyEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("EMProxy Server (WireGuard)")
+                    Text(locationManager.isEMProxyRunning ? "Attivo su 127.0.0.1:51820" : "Alternativa SideStore a LocalDevVPN")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if let wgURL = wireGuardConfigURL {
+                ShareLink(item: wgURL) {
+                    Label("Esporta Config WireGuard (LocSP_WireGuard.conf)", systemImage: "square.and.arrow.up")
+                }
+            }
         } header: {
             Text("Tunnel VPN / Dati Mobili / Rete")
         } footer: {
-            Text("Usa sempre 'LocalDevVPN / StosVPN' con 'Override Peer IP' vuoto per usare LocSP sullo stesso iPhone (sia in Wi-Fi che su 4G/5G: LocalDevVPN rileva automaticamente il peer, es. 10.7.0.2; 'Server Remoto' serve solo per un altro dispositivo). Mantieni 'Protocollo Attivo' su 'Automatico (SideStore)' per la ricerca automatica della porta RemotePairing via Bonjour con fallback automatico a Lockdown (62078).")
+            Text("In LocalDevVPN imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32, e qui lascia 'Override Peer IP' vuoto e 'Protocollo Attivo' su 'Automatico (SideStore)'. In alternativa attiva EMProxy e importa LocSP_WireGuard.conf nell'app WireGuard (stesso metodo di SideStore).")
         }
     }
 
     private var ddiSection: some View {
         Section {
+            HStack {
+                Label(
+                    locationManager.isDDICachedOffline ? "Cache DDI offline pronta (~20 MB)" : "DDI non ancora in cache offline",
+                    systemImage: locationManager.isDDICachedOffline ? "checkmark.icloud.fill" : "icloud.and.arrow.down"
+                )
+                .font(.caption)
+                .foregroundColor(locationManager.isDDICachedOffline ? .green : .secondary)
+                Spacer()
+                if locationManager.isDownloadingDDI {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            Button {
+                locationManager.preDownloadDDIFiles()
+            } label: {
+                Label(
+                    locationManager.isDDICachedOffline ? "Verifica / Aggiorna Cache DDI" : "Scarica DDI Offline (Wi-Fi / 4G-5G)",
+                    systemImage: "arrow.down.to.line.circle"
+                )
+            }
+            .disabled(locationManager.isDownloadingDDI)
+
             HStack {
                 Label(
                     locationManager.isDDIMounted ? "Developer Disk Image montato" : "Developer Disk Image non montato",
@@ -334,7 +414,7 @@ struct PairingSettingsView: View {
         } header: {
             Text("Developer Disk Image (iOS 17+)")
         } footer: {
-            Text("Il Developer Disk Image viene scaricato (anche su Dati Mobili) e montato automaticamente alla prima simulazione GPS, poi resta in cache offline.")
+            Text("Puoi scaricare i file DDI (Image.dmg, trustcache, BuildManifest) anche prima di collegare la VPN: restano in cache offline così il montaggio funziona subito anche dopo il passaggio in Modalità Aereo su 4G/5G.")
         }
     }
 
@@ -356,12 +436,25 @@ struct PairingSettingsView: View {
             }
 
             Button {
-                let url = locationManager.exportDiagnosticLog()
-                reloadLogFiles()
-                selectedLogItem = IdentifiableLogURL(url: url)
+                guard !isExportingDiag else { return }
+                isExportingDiag = true
+                Task {
+                    let url = await locationManager.exportDiagnosticLogAsync()
+                    isExportingDiag = false
+                    reloadLogFiles()
+                    selectedLogItem = IdentifiableLogURL(url: url)
+                }
             } label: {
-                Label("Crea e Apri Snapshot Diagnostico", systemImage: "doc.text.magnifyingglass")
+                HStack {
+                    Label("Crea e Apri Snapshot Diagnostico", systemImage: "doc.text.magnifyingglass")
+                    Spacer()
+                    if isExportingDiag {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
             }
+            .disabled(isExportingDiag)
 
             if !savedLogFiles.isEmpty {
                 ForEach(Array(savedLogFiles.prefix(8)), id: \.self) { url in

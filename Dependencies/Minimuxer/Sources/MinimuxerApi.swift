@@ -54,6 +54,7 @@ public struct ConnectionConfigBinding: Sendable {
     public let getOverrideTunnelPeerIp: @Sendable () -> String
     public let getRemoteServerIp: @Sendable () -> String
     public let resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)?
+    public let getExtraCandidateIps: (@Sendable () -> [String])?
 
     public init(
         setTunnelIfaceIp: @escaping @Sendable (String?) -> Void,
@@ -68,7 +69,8 @@ public struct ConnectionConfigBinding: Sendable {
         getConnectionMode: @escaping @Sendable () -> DeviceConnectionMode,
         resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)? = { servicePort in
             ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
-        }
+        },
+        getExtraCandidateIps: (@Sendable () -> [String])? = nil
     ) {
         self.setTunnelIfaceIp = setTunnelIfaceIp
         self.setTunnelPeerIp = setTunnelPeerIp
@@ -81,6 +83,7 @@ public struct ConnectionConfigBinding: Sendable {
         self.setOverrideTunnelPeerReachable = setOverrideTunnelPeerReachable
         self.getConnectionMode = getConnectionMode
         self.resolveServicePort = resolveServicePort
+        self.getExtraCandidateIps = getExtraCandidateIps
     }
 }
 
@@ -104,6 +107,7 @@ public protocol MinimuxerAPI: AnyObject {
     func restart() async throws
     func reinitializePairingData(pairingFile: String) async throws
     func mountDDI(docsPath: String) async throws -> Bool
+    func preDownloadDDI(docsPath: String) async throws
     func isDDIMounted() async throws -> Bool
 
     func fetchUDID() async throws -> String
@@ -510,4 +514,5 @@ public typealias PairingFileParser = MinimuxerCommon.PairingFileParser
 public typealias PairingFile = MinimuxerCommon.PairingFile
 public typealias PairingError = MinimuxerCommon.PairingError
 public typealias NetworkUtils = MinimuxerCommon.NetworkUtils
+public typealias TCPProbeResult = MinimuxerCommon.TCPProbeResult
 

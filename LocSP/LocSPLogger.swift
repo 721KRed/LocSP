@@ -20,6 +20,7 @@ struct LocSPDiagnosticSnapshot: Sendable {
     let isSimulating: Bool
     let isWalkingRoute: Bool
     let targetCoordinate: String?
+    let tcpProbeMatrix: [String]
     let extraContext: [String: String]
 }
 
@@ -328,6 +329,12 @@ final class LocSPLogger: @unchecked Sendable {
         lines.append("Target Coordinate:  \(snapshot.targetCoordinate ?? "none")")
         lines.append("Cached DMG Files:   \(describeCachedDMGFiles())")
 
+        if !snapshot.tcpProbeMatrix.isEmpty {
+            lines.append("")
+            lines.append("--- TCP PROBE MATRIX (EXACT POSIX ERRNO) ---")
+            lines.append(contentsOf: snapshot.tcpProbeMatrix)
+        }
+
         lines.append("")
         lines.append("--- RECENT TIMELINE (APP + MINIMUXER + FFI) ---")
         let recent = stateLock.withLock { Array(ringBuffer.suffix(300)) }
@@ -383,10 +390,11 @@ final class LocSPLogger: @unchecked Sendable {
 
     private static func redactSensitiveRustLog(_ text: String) -> String {
         // Redact multi-line byte arrays printed by Rust debug logging for sensitive pairing keys
+        // Matches both `Data([ ... ])` and pretty-printed `Data(\n    [\n        ...\n    ],\n)`
         let sensitiveKeys = ["private_key", "RootPrivateKey", "HostPrivateKey", "EscrowBag"]
         var output = text
         for key in sensitiveKeys {
-            let pattern = "\"\(key)\"\\s*:\\s*Data\\(\\[[\\s\\S]*?\\]\\)"
+            let pattern = "\"\(key)\"\\s*:\\s*Data\\(\\s*\\[[\\s\\S]*?\\]\\s*,?\\s*\\)"
             if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
                 let range = NSRange(output.startIndex..., in: output)
                 output = regex.stringByReplacingMatches(

@@ -20,17 +20,21 @@ private func ipv4String(_ value: UInt32) -> String? {
     return String(cString: buf)
 }
 
-private func sockaddrIPv4(_ sa: inout sockaddr) -> UInt32? {
+private func sockaddrIPv4(_ saPtr: UnsafePointer<sockaddr>) -> UInt32? {
+    guard saPtr.pointee.sa_family == UInt8(AF_INET) else { return nil }
     var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-    guard getnameinfo(&sa, socklen_t(sa.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
+    let len = saPtr.pointee.sa_len > 0 ? socklen_t(saPtr.pointee.sa_len) : socklen_t(MemoryLayout<sockaddr_in>.size)
+    guard getnameinfo(saPtr, len, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
           let s = String(validatingUTF8: buf) else { return nil }
     var a = in_addr()
     return inet_pton(AF_INET, s, &a) == 1 ? a.s_addr.bigEndian : nil
 }
 
-private func sockaddrIPv6(_ sa: inout sockaddr) -> String? {
-    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-    guard getnameinfo(&sa, socklen_t(sa.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
+private func sockaddrIPv6(_ saPtr: UnsafePointer<sockaddr>) -> String? {
+    guard saPtr.pointee.sa_family == UInt8(AF_INET6) else { return nil }
+    var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+    let len = saPtr.pointee.sa_len > 0 ? socklen_t(saPtr.pointee.sa_len) : socklen_t(MemoryLayout<sockaddr_in6>.size)
+    guard getnameinfo(saPtr, len, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
           let s = String(validatingUTF8: buf) else { return nil }
     return s.components(separatedBy: "%").first ?? s
 }
@@ -44,10 +48,10 @@ internal struct IPv4Info: Hashable, Sendable {
 
     init?(ifa: ifaddrs) {
         guard
-            var addr = ifa.ifa_addr?.pointee,
-            var mask = ifa.ifa_netmask?.pointee,
-            let hostRaw = sockaddrIPv4(&addr),
-            let maskRaw = sockaddrIPv4(&mask),
+            let addr = ifa.ifa_addr,
+            let mask = ifa.ifa_netmask,
+            let hostRaw = sockaddrIPv4(addr),
+            let maskRaw = sockaddrIPv4(mask),
             let hostStr = ipv4String(hostRaw),
             let maskStr = ipv4String(maskRaw)
         else { return nil }
@@ -282,8 +286,9 @@ internal final class RouteSnapshot: Sendable {
                             ifaceIPv4Mask = ipv4String(raw)
                         }
                     } else if i == Int(RTAX_DST) || i == Int(RTAX_IFA) || i == Int(RTAX_GATEWAY) {
-                        var sa = cursor.assumingMemoryBound(to: sockaddr.self).pointee
-                        if sa.sa_family == UInt8(AF_INET), let raw = sockaddrIPv4(&sa) {
+                        let saPtr = cursor.assumingMemoryBound(to: sockaddr.self)
+                        let family = saPtr.pointee.sa_family
+                        if family == UInt8(AF_INET), let raw = sockaddrIPv4(saPtr) {
                             let str = ipv4String(raw)
                             if i == Int(RTAX_DST) {
                                 destIPv4 = str
@@ -295,7 +300,7 @@ internal final class RouteSnapshot: Sendable {
                                 gwIPv4 = str
                                 gwIPv4Raw = raw
                             }
-                        } else if sa.sa_family == UInt8(AF_INET6), let str = sockaddrIPv6(&sa) {
+                        } else if family == UInt8(AF_INET6), let str = sockaddrIPv6(saPtr) {
                             if i == Int(RTAX_DST) {
                                 destIPv6 = str
                             } else if i == Int(RTAX_IFA) {
@@ -629,8 +634,7 @@ internal enum NetworkIfaceScanner {
                             ifaceAddressesMap[lowerName] = IPAddresses(v4: cur.v4 + [v4], v6: cur.v6)
 
                             if (flags & IFF_POINTOPOINT) != 0, let dstAddr = e.ifa_dstaddr {
-                                var dst = dstAddr.pointee
-                                if let dstHost = sockaddrIPv4(&dst), let dstStr = ipv4String(dstHost) {
+                                if let dstHost = sockaddrIPv4(dstAddr), let dstStr = ipv4String(dstHost) {
                                     let dstV4 = IPv4Info(host: dstStr, mask: v4.mask, hostRaw: dstHost, maskRaw: v4.maskRaw)
                                     let prev = linkLayerDestinationIPMap[lowerName]
                                     linkLayerDestinationIPMap[lowerName] = IP(v4: dstV4, v6: prev?.v6)
@@ -638,15 +642,13 @@ internal enum NetworkIfaceScanner {
                             }
                         }
                     } else if family == UInt8(AF_INET6) {
-                        var sa6 = addr.pointee
-                        if let ip6 = sockaddrIPv6(&sa6) {
+                        if let ip6 = sockaddrIPv6(addr) {
                             let cur = ifaceAddressesMap[lowerName] ?? IPAddresses()
                             ifaceAddressesMap[lowerName] = IPAddresses(v4: cur.v4, v6: cur.v6 + [ip6])
                         }
 
                         if (flags & IFF_POINTOPOINT) != 0, let dstAddr = e.ifa_dstaddr {
-                            var dst6 = dstAddr.pointee
-                            if let dstStr6 = sockaddrIPv6(&dst6) {
+                            if let dstStr6 = sockaddrIPv6(dstAddr) {
                                 let prev = linkLayerDestinationIPMap[lowerName]
                                 linkLayerDestinationIPMap[lowerName] = IP(v4: prev?.v4, v6: dstStr6)
                             }

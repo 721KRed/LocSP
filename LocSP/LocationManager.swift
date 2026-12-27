@@ -64,9 +64,10 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
     var overrideTunnelPeerReachable: Bool = false
     var remoteReachable: Bool = false
 
-    // Short cache for Bonjour _remotepairing._tcp dynamic port lookup
+    // Short cache for Bonjour _remotepairing._tcp dynamic port + resolved addresses lookup
     private var lastBonjourLookupAt: Date = .distantPast
     private var cachedBonjourPort: UInt16?
+    private var cachedBonjourAddresses: [String] = []
 
     init() {
         let savedMode = UserDefaults.standard.string(forKey: "LocSPConnectionMode")
@@ -107,6 +108,24 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             lastBonjourLookupAt = .distantPast
             cachedBonjourPort = nil
         }
+    }
+
+    func updateDiscoveredBonjourServices(_ services: [DiscoveredBonjourService]) {
+        var uniqueAddrs: [String] = []
+        for svc in services {
+            for addr in svc.addresses where !uniqueAddrs.contains(addr) {
+                uniqueAddrs.append(addr)
+            }
+        }
+        lock.withLock {
+            if !uniqueAddrs.isEmpty {
+                cachedBonjourAddresses = uniqueAddrs
+            }
+        }
+    }
+
+    func currentBonjourAddresses() -> [String] {
+        lock.withLock { cachedBonjourAddresses }
     }
 
     func currentSettings() -> (mode: DeviceConnectionMode, overridePeerIp: String, remoteServerIp: String, customRemotePairingPort: UInt16) {
@@ -154,8 +173,16 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
                 hosts.append(remoteServerIp)
             } else {
                 if !overridePeerIp.isEmpty { hosts.append(overridePeerIp) }
-                if let tp = tunnelPeerIp, !tp.isEmpty { hosts.append(tp) }
-                hosts.append(contentsOf: ["10.7.0.2", "10.7.0.1"])
+                if let tp = tunnelPeerIp, !tp.isEmpty, !hosts.contains(tp) { hosts.append(tp) }
+                for defHost in ["10.7.0.2", "10.7.0.1"] where !hosts.contains(defHost) {
+                    hosts.append(defHost)
+                }
+                for bAddr in cachedBonjourAddresses where !hosts.contains(bAddr) {
+                    hosts.append(bAddr)
+                }
+                for lo in ["127.0.0.1", "::1"] where !hosts.contains(lo) {
+                    hosts.append(lo)
+                }
             }
             return (
                 customRemotePairingPort,
@@ -165,11 +192,12 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             )
         }
 
-        if manualPort > 0 {
+        // If user set a manual port and it hasn't been tried yet, try it first!
+        if manualPort > 0 && manualPort != currentPort {
             return manualPort
         }
 
-        if recentEnough, let cached, cached > 0 {
+        if recentEnough, let cached, cached > 0, cached != currentPort {
             return cached
         }
 
@@ -180,27 +208,56 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             timeoutSeconds: 1.8
         )
 
+        var bonjourAddrs: [String] = []
+        for svc in services {
+            for addr in svc.addresses where !bonjourAddrs.contains(addr) {
+                bonjourAddrs.append(addr)
+            }
+        }
+        if !bonjourAddrs.isEmpty {
+            lock.withLock { cachedBonjourAddresses = bonjourAddrs }
+        }
+
+        var allHosts = candidateHosts
+        for addr in bonjourAddrs where !allHosts.contains(addr) {
+            allHosts.append(addr)
+        }
+
+        var candidatePorts: [UInt16] = Array(Set(services.map(\.port))).sorted()
+        if !candidatePorts.contains(MinimuxerConstants.remotePairingPort) {
+            candidatePorts.append(MinimuxerConstants.remotePairingPort)
+        }
+        if manualPort > 0 && !candidatePorts.contains(manualPort) {
+            candidatePorts.append(manualPort)
+        }
+
         var chosenPort: UInt16?
         if !services.isEmpty {
-            let uniquePorts = Array(Set(services.map(\.port))).sorted()
-            LocSPLogger.shared.log(.info, category: "Bonjour", "Porte _remotepairing._tcp. trovate: \(uniquePorts)")
-
-            // Prefer the discovered port that actually accepts TCP on our tunnel peer IP
-            outer: for port in uniquePorts {
-                for host in candidateHosts {
-                    if NetworkUtils.testTCP(ip: host, port: port, timeoutMs: 350) {
-                        LocSPLogger.shared.log(.info, category: "Bonjour", "Porta dinamica confermata via TCP: \(host):\(port)")
-                        chosenPort = port
-                        break outer
-                    }
-                }
-            }
-
-            if chosenPort == nil {
-                chosenPort = uniquePorts.first(where: { $0 != currentPort }) ?? uniquePorts.first
-            }
+            LocSPLogger.shared.log(
+                .info,
+                category: "Bonjour",
+                "Porte _remotepairing._tcp. trovate: \(services.map(\.port)) • indirizzi: [\(bonjourAddrs.joined(separator: ", "))]"
+            )
         } else {
             LocSPLogger.shared.log(.warn, category: "Bonjour", "Nessun servizio _remotepairing._tcp. trovato in rete locale.")
+        }
+
+        // Probe every candidate port against VPN peers + Bonjour resolved addresses
+        outer: for port in candidatePorts {
+            for host in allHosts {
+                if NetworkUtils.testTCP(ip: host, port: port, timeoutMs: 300) {
+                    LocSPLogger.shared.log(.info, category: "Bonjour", "Porta dinamica confermata via TCP: \(host):\(port)")
+                    chosenPort = port
+                    break outer
+                }
+            }
+        }
+
+        if chosenPort == nil {
+            let bonjourPorts = Array(Set(services.map(\.port))).sorted()
+            chosenPort = bonjourPorts.first(where: { $0 != currentPort })
+                ?? bonjourPorts.first
+                ?? (currentPort != MinimuxerConstants.remotePairingPort ? MinimuxerConstants.remotePairingPort : nil)
         }
 
         lock.withLock {
@@ -255,6 +312,9 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
                     return servicePort
                 }
                 return ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
+            },
+            getExtraCandidateIps: { [weak self] in
+                self?.currentBonjourAddresses() ?? []
             }
         )
     }
@@ -281,6 +341,13 @@ final class LocationManager: ObservableObject {
     @Published var isScanningBonjour = false
     @Published var isDDIMounted = false
     @Published var isMountingDDI = false
+    @Published var isDDICachedOffline = false
+    @Published var isDownloadingDDI = false
+    @Published var isCellularOnlyWithoutWifi = false
+
+    // SideStore EMProxy (WireGuard local server on 127.0.0.1:51820)
+    @Published var isEMProxyEnabled = false
+    @Published var isEMProxyRunning = false
 
     // Error log tracking
     @Published var lastErrorLogURL: URL?
@@ -318,9 +385,11 @@ final class LocationManager: ObservableObject {
 
     private let bindingState = LocSPConnectionBindingState()
     private var minimuxerStarted = false
+    private var hasBoundConfig = false
     private var startedPairingProtocol: PairingProtocol = .unknown
     private var statusCancellable: AnyCancellable?
     private var pathCancellable: AnyCancellable?
+    private var autoReconnectTask: Task<Void, Never>?
     private var singlePointTask: Task<Void, Never>?
     private var walkTask: Task<Void, Never>?
     private var wirelessBgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -355,9 +424,11 @@ final class LocationManager: ObservableObject {
             ? settings.customRemotePairingPort
             : MinimuxerConstants.remotePairingPort
         self.activeServicePort = initialPort
+        self.isEMProxyEnabled = UserDefaults.standard.bool(forKey: "LocSPEMProxyEnabled")
 
         Minimuxer.shared.set(MinimuxerParams(backend: .idevice, remotePairingPort: initialPort))
         reloadPairingFilePresence()
+        refreshDDICacheStatus()
         updateNetworkTransportLabel()
 
         if FileManager.default.fileExists(atPath: LocSPLogger.shared.latestErrorLogURL.path) {
@@ -365,6 +436,12 @@ final class LocationManager: ObservableObject {
         }
 
         observeMinimuxerStatus()
+
+        if isEMProxyEnabled {
+            Task {
+                await self.startEMProxyIfEnabled()
+            }
+        }
 
         if hasAnyPairingFile {
             Task {
@@ -384,6 +461,18 @@ final class LocationManager: ObservableObject {
                     guard let self else { return }
                     self.updateNetworkTransportLabel()
                     LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
+
+                    // Auto-reconnect after Airplane Mode toggle (LocationLab 4G/5G flow) or VPN toggle
+                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI {
+                        self.autoReconnectTask?.cancel()
+                        self.autoReconnectTask = Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: 650_000_000)
+                            guard !Task.isCancelled, let self else { return }
+                            if self.hasAnyPairingFile && !self.connectionHealth.isReady {
+                                await self.refreshConnectionStatus()
+                            }
+                        }
+                    }
                 }
             }
 
@@ -399,7 +488,7 @@ final class LocationManager: ObservableObject {
                         self.detectedPeerIP = self.bindingState.resolvedPeerIP()
                         self.activeProtocol = Minimuxer.shared.core.pairingFileType
                         self.activeServicePort = Minimuxer.shared.currentServicePort
-                        self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: peer)
+                        self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: "\(peer):\(self.activeServicePort)")
                         self.hasActiveError = false
                         LocSPLogger.shared.log(.info, category: "Minimuxer", "Stato pronto: protocol=\(self.activePairingLabel), peer=\(peer):\(self.activeServicePort), net=\(self.networkTransportLabel)")
                     case .failure(let err):
@@ -417,6 +506,7 @@ final class LocationManager: ObservableObject {
     private func updateNetworkTransportLabel() {
         let net = Minimuxer.shared.network
         let hasVPN = net.isUTunAvailable || net.isIKEv2IPSecAvailable
+        isCellularOnlyWithoutWifi = net.isCellularSatisfied && !net.isWifiSatisfied
         if net.isWifiSatisfied {
             networkTransportLabel = hasVPN ? "Wi-Fi + VPN" : "Wi-Fi (VPN off)"
         } else if net.isCellularSatisfied {
@@ -424,10 +514,102 @@ final class LocationManager: ObservableObject {
         } else if net.isWiredSatisfied {
             networkTransportLabel = hasVPN ? "Ethernet + VPN" : "Ethernet"
         } else if hasVPN {
-            networkTransportLabel = "VPN Locale"
+            networkTransportLabel = "VPN Locale (Offline/Aereo)"
         } else {
             networkTransportLabel = "Nessuna rete / VPN"
         }
+    }
+
+    func refreshDDICacheStatus() {
+        let dmgDir = documentsURL.appendingPathComponent("DMG", isDirectory: true)
+        let img = dmgDir.appendingPathComponent("Image.dmg")
+        let tc = dmgDir.appendingPathComponent("Image.dmg.trustcache")
+        let mft = dmgDir.appendingPathComponent("BuildManifest.plist")
+        let imgSize = (try? FileManager.default.attributesOfItem(atPath: img.path)[.size] as? Int) ?? 0
+        let tcSize = (try? FileManager.default.attributesOfItem(atPath: tc.path)[.size] as? Int) ?? 0
+        let mftSize = (try? FileManager.default.attributesOfItem(atPath: mft.path)[.size] as? Int) ?? 0
+        isDDICachedOffline = (imgSize >= 1_000_000 && tcSize >= 64 && mftSize >= 1_000)
+    }
+
+    func preDownloadDDIFiles() {
+        guard !isDownloadingDDI else { return }
+        isDownloadingDDI = true
+        statusMessage = "Download Developer Disk Image (circa 20 MB, anche su 4G/5G)..."
+        LocSPLogger.shared.log(.info, category: "DDI", "Avvio pre-download offline DDI (Image.dmg, trustcache, BuildManifest)...")
+
+        Task {
+            defer {
+                self.isDownloadingDDI = false
+                self.refreshDDICacheStatus()
+            }
+            do {
+                try await Minimuxer.shared.core.preDownloadDDI(docsPath: documentsURL.path)
+                self.refreshDDICacheStatus()
+                self.hasActiveError = false
+                self.statusMessage = "Developer Disk Image scaricato e salvato in cache offline."
+                LocSPLogger.shared.log(.info, category: "DDI", "Pre-download offline DDI completato con successo")
+            } catch {
+                let logURL = self.logErrorReport(context: "preDownloadDDIFiles", error: error)
+                self.statusMessage = "Download DDI fallito: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
+            }
+        }
+    }
+
+    // MARK: - SideStore EMProxy (WireGuard Local Server)
+
+    func setEMProxyEnabled(_ enabled: Bool) {
+        isEMProxyEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "LocSPEMProxyEnabled")
+        Task {
+            if enabled {
+                await self.startEMProxyIfEnabled()
+                if self.hasAnyPairingFile {
+                    await self.refreshConnectionStatus()
+                }
+            } else {
+                try? await Minimuxer.shared.emproxy.stop()
+                self.isEMProxyRunning = false
+                LocSPLogger.shared.log(.info, category: "EMProxy", "EMProxy WireGuard server fermato")
+            }
+        }
+    }
+
+    private func startEMProxyIfEnabled() async {
+        guard isEMProxyEnabled else { return }
+        let port = customRemotePairingPort > 0 ? customRemotePairingPort : MinimuxerConstants.remotePairingPort
+        Minimuxer.shared.emproxy.setHandshakeClient(host: "10.7.0.1", port: port, enabled: false)
+        do {
+            try await Minimuxer.shared.emproxy.start(
+                host: MinimuxerConstants.empServerHost,
+                port: MinimuxerConstants.empServerPort
+            )
+            isEMProxyRunning = true
+            LocSPLogger.shared.log(.info, category: "EMProxy", "EMProxy WireGuard server avviato su \(MinimuxerConstants.empServerHost):\(MinimuxerConstants.empServerPort)")
+        } catch {
+            // If already running, treat as active
+            let desc = error.localizedDescription
+            LocSPLogger.shared.log(.warn, category: "EMProxy", "Avvio EMProxy: \(desc)")
+            isEMProxyRunning = desc.lowercased().contains("already")
+        }
+    }
+
+    func exportWireGuardConfigFile() -> URL {
+        // Standard SideStore EMProxy WireGuard config (matches EMProxy.xcframework hardcoded keys)
+        let config = """
+        [Interface]
+        PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
+        Address = 10.7.0.10/24
+
+        [Peer]
+        PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
+        AllowedIPs = 10.7.0.1/32
+        Endpoint = 127.0.0.1:51820
+        PersistentKeepalive = 25
+        """
+        let url = documentsURL.appendingPathComponent("LocSP_WireGuard.conf")
+        try? Data(config.utf8).write(to: url, options: .atomic)
+        LocSPLogger.shared.log(.info, category: "EMProxy", "Esportato file configurazione WireGuard: \(url.lastPathComponent)")
+        return url
     }
 
     private func reloadPairingFilePresence() {
@@ -464,14 +646,79 @@ final class LocationManager: ObservableObject {
                 timeoutSeconds: 2.5
             )
             self.discoveredBonjourServices = services
+            self.bindingState.updateDiscoveredBonjourServices(services)
             LocSPLogger.shared.log(.info, category: "Bonjour", "Scansione manuale completata: \(services.count) servizi trovati")
         }
     }
 
     // MARK: - Diagnostics & Error Logging
 
+    private func runTCPProbeMatrix() async -> [String] {
+        var hosts: [String] = []
+        func addHost(_ h: String?) {
+            guard let h = h?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty, !hosts.contains(h) else { return }
+            hosts.append(h)
+        }
+
+        addHost(overridePeerIp)
+        addHost(bindingState.diagnosticState().tunnelPeerIp)
+        addHost("10.7.0.2")
+        addHost("10.7.0.1")
+        for addr in bindingState.currentBonjourAddresses() {
+            addHost(addr)
+        }
+        for svc in discoveredBonjourServices {
+            for addr in svc.addresses {
+                addHost(addr)
+            }
+        }
+        for iface in Minimuxer.shared.network.activeInterfaces where iface.type == .cellular || iface.type == .wifi {
+            if !iface.ip.isEmpty && !iface.ip.contains(":") {
+                addHost(iface.ip)
+            }
+        }
+        addHost("127.0.0.1")
+        addHost("::1")
+
+        var ports: [UInt16] = []
+        func addPort(_ p: UInt16) {
+            guard p > 0, !ports.contains(p) else { return }
+            ports.append(p)
+        }
+        if customRemotePairingPort > 0 { addPort(customRemotePairingPort) }
+        for svc in discoveredBonjourServices { addPort(svc.port) }
+        addPort(MinimuxerConstants.remotePairingPort)
+        addPort(MinimuxerConstants.lockdowndPort)
+
+        let targetHosts = hosts
+        let targetPorts = ports
+
+        return await Task.detached(priority: .utility) {
+            await withTaskGroup(of: (Int, String).self, returning: [String].self) { group in
+                var idx = 0
+                for host in targetHosts {
+                    for port in targetPorts {
+                        let order = idx
+                        idx += 1
+                        group.addTask {
+                            let res = NetworkUtils.probeTCP(ip: host, port: port, timeoutMs: 250, quiet: true)
+                            let status = res.reachable ? "CONNECTED" : res.errorName
+                            return (order, "  • \(host):\(port) -> \(status) (\(res.elapsedMs)ms)")
+                        }
+                    }
+                }
+                var collected: [(Int, String)] = []
+                for await item in group {
+                    collected.append(item)
+                }
+                return collected.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+        }.value
+    }
+
     private func makeDiagnosticSnapshot(
         targetCoordinate: CLLocationCoordinate2D? = nil,
+        tcpProbeMatrix: [String] = [],
         extra: [String: String] = [:]
     ) -> LocSPDiagnosticSnapshot {
         let diag = bindingState.diagnosticState()
@@ -480,10 +727,15 @@ final class LocationManager: ObservableObject {
         }
         var mergedExtra = extra
         mergedExtra["CustomRemotePairingPort"] = customRemotePairingPort > 0 ? "\(customRemotePairingPort)" : "auto (Bonjour)"
+        mergedExtra["EMProxyEnabled"] = "\(isEMProxyEnabled) (running=\(isEMProxyRunning))"
+        mergedExtra["DDICachedOffline"] = "\(isDDICachedOffline)"
         if !discoveredBonjourServices.isEmpty {
             mergedExtra["LastBonjourServices"] = discoveredBonjourServices
-                .map { "\($0.name)@\($0.hostName):\($0.port)" }
-                .joined(separator: ", ")
+                .map { svc in
+                    let addrPart = svc.addresses.isEmpty ? "" : " [\(svc.addresses.joined(separator: ", "))]"
+                    return "\(svc.name)@\(svc.hostName):\(svc.port)\(addrPart)"
+                }
+                .joined(separator: "; ")
         }
         return LocSPDiagnosticSnapshot(
             preferredProtocol: preferredProtocol.rawValue,
@@ -504,6 +756,7 @@ final class LocationManager: ObservableObject {
             isSimulating: isSimulating,
             isWalkingRoute: isWalkingRoute,
             targetCoordinate: coordText,
+            tcpProbeMatrix: tcpProbeMatrix,
             extraContext: mergedExtra
         )
     }
@@ -513,14 +766,27 @@ final class LocationManager: ObservableObject {
         context: String,
         error: Error,
         targetCoordinate: CLLocationCoordinate2D? = nil,
+        tcpProbeMatrix: [String] = [],
         extra: [String: String] = [:]
     ) -> URL {
-        let snapshot = makeDiagnosticSnapshot(targetCoordinate: targetCoordinate, extra: extra)
+        let snapshot = makeDiagnosticSnapshot(
+            targetCoordinate: targetCoordinate,
+            tcpProbeMatrix: tcpProbeMatrix,
+            extra: extra
+        )
         let reportURL = LocSPLogger.shared.recordError(context: context, error: error, snapshot: snapshot)
         self.lastErrorLogURL = reportURL
         self.lastErrorDate = Date()
         self.hasActiveError = true
         return reportURL
+    }
+
+    func exportDiagnosticLogAsync(reason: String = "Richiesta manuale utente") async -> URL {
+        updateNetworkTransportLabel()
+        refreshDDICacheStatus()
+        let matrix = await runTCPProbeMatrix()
+        let snapshot = makeDiagnosticSnapshot(tcpProbeMatrix: matrix, extra: ["Trigger": reason])
+        return LocSPLogger.shared.exportDiagnosticSnapshot(reason: reason, snapshot: snapshot)
     }
 
     @discardableResult
@@ -787,7 +1053,10 @@ final class LocationManager: ObservableObject {
             "attemptConnect(protocol=\(protocolType.rawValue), port=\(Minimuxer.shared.port(for: protocolType)), net=\(Minimuxer.shared.network.networkSummary))"
         )
 
-        await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
+        if !hasBoundConfig {
+            await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
+            hasBoundConfig = true
+        }
 
         if !minimuxerStarted || startedPairingProtocol != protocolType {
             if minimuxerStarted {
@@ -811,6 +1080,8 @@ final class LocationManager: ObservableObject {
                 throw LocSPError.minimuxerFailed(error.localizedDescription)
             }
         }
+
+        await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
 
         var lastErrorObj: Error = LocSPError.minimuxerFailed("Minimuxer non risulta pronto.")
         for attempt in 0..<maxAttempts {
@@ -909,7 +1180,8 @@ final class LocationManager: ObservableObject {
             }
         } catch {
             isDDIMounted = false
-            let logURL = logErrorReport(context: "refreshConnectionStatus", error: error)
+            let matrix = await runTCPProbeMatrix()
+            let logURL = logErrorReport(context: "refreshConnectionStatus", error: error, tcpProbeMatrix: matrix)
             if !isSimulating && !isWalkingRoute {
                 statusMessage = "\(presentableError(error)) • Log salvato: \(logURL.lastPathComponent)"
             }
@@ -923,8 +1195,17 @@ final class LocationManager: ObservableObject {
         LocSPLogger.shared.log(.info, category: "DDI", "Avvio montaggio manuale DDI...")
 
         Task {
-            defer { self.isMountingDDI = false }
+            defer {
+                self.isMountingDDI = false
+                self.refreshDDICacheStatus()
+            }
             do {
+                if !self.isDDICachedOffline {
+                    self.statusMessage = "Download file DDI in cache offline..."
+                    try? await Minimuxer.shared.core.preDownloadDDI(docsPath: documentsURL.path)
+                    self.refreshDDICacheStatus()
+                }
+                self.statusMessage = "Connessione Minimuxer e montaggio DDI..."
                 try await ensureMinimuxerReady()
                 _ = try await Minimuxer.shared.core.mountDDI(docsPath: documentsURL.path)
                 self.isDDIMounted = true
@@ -932,7 +1213,8 @@ final class LocationManager: ObservableObject {
                 self.statusMessage = "Developer Disk Image montato correttamente."
                 LocSPLogger.shared.log(.info, category: "DDI", "Montaggio manuale DDI completato")
             } catch {
-                let logURL = logErrorReport(context: "mountDDIManually", error: error)
+                let matrix = await runTCPProbeMatrix()
+                let logURL = logErrorReport(context: "mountDDIManually", error: error, tcpProbeMatrix: matrix)
                 self.statusMessage = "Errore montaggio DDI: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
             }
         }
@@ -959,6 +1241,7 @@ final class LocationManager: ObservableObject {
                 try Task.checkCancellation()
                 try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
                 self.isDDIMounted = true
+                self.refreshDDICacheStatus()
                 self.isSimulating = true
                 self.hasActiveError = false
                 self.currentSimulatedCoordinate = targetCoord
@@ -968,10 +1251,12 @@ final class LocationManager: ObservableObject {
                 return
             } catch {
                 self.isSimulating = false
+                let matrix = await runTCPProbeMatrix()
                 let logURL = logErrorReport(
                     context: "startSimulation",
                     error: error,
                     targetCoordinate: targetCoord,
+                    tcpProbeMatrix: matrix,
                     extra: ["Action": "setSimulatedLocation"]
                 )
                 self.statusMessage = "Errore GPS: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
@@ -1162,18 +1447,17 @@ final class LocationManager: ObservableObject {
 
     private func friendlyMinimuxerMessage(_ error: MinimuxerError) -> String {
         let onCellular = Minimuxer.shared.network.isCellularSatisfied && !Minimuxer.shared.network.isWifiSatisfied
-        let portHint = " Su iOS la porta RemotePairing può cambiare da 49152: usa 'Cerca Porta Bonjour' nelle impostazioni o riavvia l'iPhone."
         let cellularHint = onCellular
-            ? " Nota: su solo Dati Mobili iOS può disattivare remotepairingd finché il Wi-Fi non è acceso o usa Protocollo Automatico/Lockdown."
-            : ""
+            ? " Su soli Dati Mobili (4G/5G): 1) verifica in LocalDevVPN Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (Override Peer IP vuoto qui); 2) attiva Modalità Aereo per 3s con Wi-Fi spento finché LocSP diventa verde, poi disattivala (metodo LocationLab); oppure usa WireGuard + EMProxy."
+            : " Verifica in LocalDevVPN Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (lascia Override Peer IP vuoto) o riavvia l'iPhone se remotepairingd è bloccato."
 
         switch error {
         case .noVPN:
-            return "LocalDevVPN / StosVPN non è attiva. Attiva la VPN locale e riprova."
+            return "LocalDevVPN / StosVPN (o WireGuard + EMProxy) non è attiva. Attiva la VPN locale e riprova."
         case .invalidVPN(let reason):
-            return "Tunnel VPN non raggiungibile (\(reason)).\(portHint)\(cellularHint)"
+            return "Tunnel VPN non raggiungibile (\(reason)).\(cellularHint)"
         case .noDevice(let reason):
-            return "Porta daemon iOS non raggiungibile sul tunnel (\(reason)). Usa modalità LocalDevVPN (non Server Remoto).\(portHint)\(cellularHint)"
+            return "Daemon iOS non raggiungibile sul tunnel (\(reason)).\(cellularHint)"
         case .invalidPairing(let proto, let reason):
             return "File di pairing \(proto) non accettato dal dispositivo (\(reason)). Rigeneralo come in SideStore."
         case .mount(_, let reason):
