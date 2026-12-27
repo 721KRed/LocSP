@@ -72,9 +72,19 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
+    private let ffiQueue = DispatchQueue(label: "com.sidestore.idevice.ffi")
+    private let ffiLock = NSRecursiveLock()
+
     private var pairingFile: OpaquePointer? = nil
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
+
+    // Persistent LocationSimulation session handles (must be freed in reverse dependency order)
+    private var locationSimHandle: OpaquePointer? = nil
+    private var locationSimServer: OpaquePointer? = nil
+    private var lockdownLocationHandshake: OpaquePointer? = nil
+    private var lockdownLocationAdapter: OpaquePointer? = nil
+    private var legacyLocationSimHandle: OpaquePointer? = nil
 
     public override init() {
         try! super.init()
@@ -84,8 +94,36 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         cleanup()
     }
 
+    private func invalidateLocationSimulationSession() {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
+        if let legacy = legacyLocationSimHandle {
+            lockdown_location_simulation_free(legacy)
+            legacyLocationSimHandle = nil
+        }
+        if let locSim = locationSimHandle {
+            location_simulation_free(locSim)
+            locationSimHandle = nil
+        }
+        if let server = locationSimServer {
+            remote_server_free(server)
+            locationSimServer = nil
+        }
+        if let ldHandshake = lockdownLocationHandshake {
+            rsd_handshake_free(ldHandshake)
+            lockdownLocationHandshake = nil
+        }
+        if let ldAdapter = lockdownLocationAdapter {
+            adapter_free(ldAdapter)
+            lockdownLocationAdapter = nil
+        }
+    }
+
     public override func cleanup() {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
         debugLog("[IdeviceGateway] cleanup() called")
+        invalidateLocationSimulationSession()
         if let pairingFile = self.pairingFile {
             verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
             if pairingFileType == .rppairing {
@@ -108,7 +146,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     public override func invalidateConnection() {
-        debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
+        debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale location session, adapter and handshake")
+        invalidateLocationSimulationSession()
         if let handshake = handshake {
             rsd_handshake_free(handshake)
             self.handshake = nil
@@ -120,7 +161,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     public override func stop() async throws {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             self.cleanup()
         }
         try await super.stop()
@@ -139,6 +180,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     private func syncStart(pairingFileContent: String, preferred: PairingProtocol?) throws {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
         debugLog("[IdeviceGateway] start() called, pairingFileContent length: \(pairingFileContent.count)")
         cleanup()
         
@@ -240,6 +283,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     private func ensureRPConnection() throws {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
         debugLog("[IdeviceGateway] ensureRPConnection() started, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
         if adapter != nil && handshake != nil {
             verboseLog("[IdeviceGateway] ensureRPConnection() using existing connection")
@@ -2289,24 +2334,339 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] afcClientFree() freeing AFC client handle")
         afc_client_free(client)
     }
+
+    // MARK: - Native Location Simulation (RPPairing & Lockdown)
+
+    private func makeLockdownTcpProvider() throws -> OpaquePointer {
+        guard let deviceEndpointIp = deviceEndpointIp else {
+            throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
+        }
+        guard let pairingFileData = self.pairingFileData else {
+            throw IdeviceGatewayError(.invalidPairingFile, reason: "pairingFileData is nil")
+        }
+
+        var tempPairingFile: OpaquePointer? = nil
+        let parseErr = pairingFileData.withUnsafeBytes { buf in
+            idevice_pairing_file_from_bytes(
+                buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                UInt(pairingFileData.count),
+                &tempPairingFile
+            )
+        }
+        if let parseErr = parseErr {
+            let msg = self.getErrorMessage(from: parseErr)
+            defer { safeFreeError(parseErr) }
+            throw IdeviceGatewayError(.invalidPairingFile, reason: "Failed to parse lockdown pairing file: \(msg)")
+        }
+        guard let tempPairingFile = tempPairingFile else {
+            throw IdeviceGatewayError(.invalidPairingFile, reason: "Temporary pairing file was nil")
+        }
+
+        var provider: OpaquePointer? = nil
+        let provErr = try withSockaddr(ip: deviceEndpointIp, port: getPort(for: .lockdown)) { sockaddrPtr, _ in
+            sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
+            }
+        }
+        if let provErr = provErr {
+            idevice_pairing_file_free(tempPairingFile)
+            let msg = self.getErrorMessage(from: provErr)
+            defer { safeFreeError(provErr) }
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider: \(msg)")
+        }
+        guard let provider = provider else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "TCP provider was nil")
+        }
+        return provider
+    }
+
+    private func ensureDvtLocationSessionRPPairing() throws -> OpaquePointer {
+        if let locSim = locationSimHandle {
+            return locSim
+        }
+
+        try ensureRPConnection()
+
+        var server: OpaquePointer? = nil
+        var rsErr = remote_server_connect_rsd(adapter, handshake, &server)
+        if let firstErr = rsErr {
+            let firstMsg = getErrorMessage(from: firstErr)
+            debugLog("[IdeviceGateway] remote_server_connect_rsd failed (\(firstMsg)), retrying with fresh RP tunnel...")
+            safeFreeError(firstErr)
+            invalidateConnection()
+
+            try ensureRPConnection()
+            rsErr = remote_server_connect_rsd(adapter, handshake, &server)
+            if let secondErr = rsErr {
+                let msg = getErrorMessage(from: secondErr)
+                defer { safeFreeError(secondErr) }
+                invalidateConnection()
+                if isPairingError(secondErr) {
+                    throw IdeviceGatewayError(.invalidPairingFile, reason: "RemoteServer handshake failed: \(msg)")
+                }
+                throw IdeviceGatewayError(.serviceError, reason: "Failed to connect to DVT RemoteServer (assicurati che la Modalità Sviluppatore sia attiva e il DDI montato): \(msg)")
+            }
+        }
+
+        guard let server = server else {
+            throw IdeviceGatewayError(.serviceError, reason: "RemoteServer handle was nil")
+        }
+
+        var locSim: OpaquePointer? = nil
+        if let simErr = location_simulation_new(server, &locSim) {
+            let msg = getErrorMessage(from: simErr)
+            safeFreeError(simErr)
+            remote_server_free(server)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to open LocationSimulation service: \(msg)")
+        }
+        guard let locSim = locSim else {
+            remote_server_free(server)
+            throw IdeviceGatewayError(.serviceError, reason: "LocationSimulation handle was nil")
+        }
+
+        self.locationSimServer = server
+        self.locationSimHandle = locSim
+        return locSim
+    }
+
+    private func ensureDvtLocationSessionLockdown() throws -> OpaquePointer {
+        if let locSim = locationSimHandle {
+            return locSim
+        }
+
+        let provider = try makeLockdownTcpProvider()
+        defer { idevice_provider_free(provider) }
+
+        var cdp: OpaquePointer? = nil
+        if let cdpErr = core_device_proxy_connect(provider, &cdp) {
+            let msg = getErrorMessage(from: cdpErr)
+            defer { safeFreeError(cdpErr) }
+            if isPairingError(cdpErr) {
+                throw IdeviceGatewayError(.invalidPairingFile, reason: "CoreDeviceProxy pairing error: \(msg)")
+            }
+            throw IdeviceGatewayError(.connectionFailed, reason: "CoreDeviceProxy connect failed: \(msg)")
+        }
+        guard let cdp = cdp else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "CoreDeviceProxy handle was nil")
+        }
+
+        var rsdPort: UInt16 = 0
+        if let portErr = core_device_proxy_get_server_rsd_port(cdp, &rsdPort) {
+            let msg = getErrorMessage(from: portErr)
+            safeFreeError(portErr)
+            core_device_proxy_free(cdp)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to get CoreDeviceProxy RSD port: \(msg)")
+        }
+
+        // core_device_proxy_create_tcp_adapter consumes `cdp` unconditionally.
+        var ldAdapter: OpaquePointer? = nil
+        if let adapterErr = core_device_proxy_create_tcp_adapter(cdp, &ldAdapter) {
+            let msg = getErrorMessage(from: adapterErr)
+            defer { safeFreeError(adapterErr) }
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create software TCP tunnel adapter: \(msg)")
+        }
+        guard let ldAdapter = ldAdapter else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "Software TCP adapter was nil")
+        }
+
+        var rsdStream: OpaquePointer? = nil
+        if let connErr = adapter_connect(ldAdapter, rsdPort, &rsdStream) {
+            let msg = getErrorMessage(from: connErr)
+            safeFreeError(connErr)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to connect to RSD port \(rsdPort) over software tunnel: \(msg)")
+        }
+        guard let rsdStream = rsdStream else {
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD stream was nil")
+        }
+
+        // rsd_handshake_new consumes `rsdStream` unconditionally.
+        var ldHandshake: OpaquePointer? = nil
+        if let hsErr = rsd_handshake_new(rsdStream, &ldHandshake) {
+            let msg = getErrorMessage(from: hsErr)
+            safeFreeError(hsErr)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD handshake failed: \(msg)")
+        }
+        guard let ldHandshake = ldHandshake else {
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD handshake handle was nil")
+        }
+
+        var server: OpaquePointer? = nil
+        if let rsErr = remote_server_connect_rsd(ldAdapter, ldHandshake, &server) {
+            let msg = getErrorMessage(from: rsErr)
+            safeFreeError(rsErr)
+            rsd_handshake_free(ldHandshake)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to connect to DVT RemoteServer via Lockdown tunnel: \(msg)")
+        }
+        guard let server = server else {
+            rsd_handshake_free(ldHandshake)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "RemoteServer handle was nil")
+        }
+
+        var locSim: OpaquePointer? = nil
+        if let simErr = location_simulation_new(server, &locSim) {
+            let msg = getErrorMessage(from: simErr)
+            safeFreeError(simErr)
+            remote_server_free(server)
+            rsd_handshake_free(ldHandshake)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to open LocationSimulation service: \(msg)")
+        }
+        guard let locSim = locSim else {
+            remote_server_free(server)
+            rsd_handshake_free(ldHandshake)
+            adapter_free(ldAdapter)
+            throw IdeviceGatewayError(.serviceError, reason: "LocationSimulation handle was nil")
+        }
+
+        self.lockdownLocationAdapter = ldAdapter
+        self.lockdownLocationHandshake = ldHandshake
+        self.locationSimServer = server
+        self.locationSimHandle = locSim
+        return locSim
+    }
+
+    private func ensureLegacyLockdownLocationSession() throws -> OpaquePointer {
+        if let legacy = legacyLocationSimHandle {
+            return legacy
+        }
+        let provider = try makeLockdownTcpProvider()
+        defer { idevice_provider_free(provider) }
+
+        var handle: OpaquePointer? = nil
+        if let err = lockdown_location_simulation_connect(provider, &handle) {
+            let msg = getErrorMessage(from: err)
+            defer { safeFreeError(err) }
+            throw IdeviceGatewayError(.serviceError, reason: "Legacy lockdown location simulation connect failed: \(msg)")
+        }
+        guard let handle = handle else {
+            throw IdeviceGatewayError(.serviceError, reason: "Legacy location simulation handle was nil")
+        }
+        self.legacyLocationSimHandle = handle
+        return handle
+    }
+
+    private func syncSetSimulatedLocation(latitude: Double, longitude: Double) throws {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
+        try verifyInitialized()
+
+        if pairingFileType == .rppairing {
+            let locSim = try ensureDvtLocationSessionRPPairing()
+            if let setErr = location_simulation_set(locSim, latitude, longitude) {
+                let firstMsg = getErrorMessage(from: setErr)
+                debugLog("[IdeviceGateway] location_simulation_set failed (\(firstMsg)), reconnecting once...")
+                safeFreeError(setErr)
+                invalidateConnection()
+
+                let freshLocSim = try ensureDvtLocationSessionRPPairing()
+                if let retryErr = location_simulation_set(freshLocSim, latitude, longitude) {
+                    let msg = getErrorMessage(from: retryErr)
+                    defer { safeFreeError(retryErr) }
+                    invalidateLocationSimulationSession()
+                    throw IdeviceGatewayError(.serviceError, reason: "Failed to set simulated location: \(msg)")
+                }
+            }
+            return
+        }
+
+        // Lockdown mode: iOS 17+ CoreDeviceProxy + RSD + DVT, with pre-17 fallback
+        do {
+            let locSim = try ensureDvtLocationSessionLockdown()
+            if let setErr = location_simulation_set(locSim, latitude, longitude) {
+                let firstMsg = getErrorMessage(from: setErr)
+                debugLog("[IdeviceGateway] lockdown DVT location_simulation_set failed (\(firstMsg)), reconnecting once...")
+                safeFreeError(setErr)
+                invalidateLocationSimulationSession()
+
+                let freshLocSim = try ensureDvtLocationSessionLockdown()
+                if let retryErr = location_simulation_set(freshLocSim, latitude, longitude) {
+                    let msg = getErrorMessage(from: retryErr)
+                    defer { safeFreeError(retryErr) }
+                    invalidateLocationSimulationSession()
+                    throw IdeviceGatewayError(.serviceError, reason: "Failed to set simulated location via Lockdown: \(msg)")
+                }
+            }
+        } catch let dvtErr {
+            // Only attempt pre-17 legacy service if DVT wasn't available due to older iOS
+            if let version = try? syncGetLockdownValue(key: "ProductVersion"),
+               let major = version.split(separator: ".").first.flatMap({ Int($0) }),
+               major < 17 {
+                let legacy = try ensureLegacyLockdownLocationSession()
+                let latStr = String(format: "%.7f", latitude)
+                let lonStr = String(format: "%.7f", longitude)
+                let err = latStr.withCString { latPtr in
+                    lonStr.withCString { lonPtr in
+                        lockdown_location_simulation_set(legacy, latPtr, lonPtr)
+                    }
+                }
+                if let err = err {
+                    let msg = getErrorMessage(from: err)
+                    defer { safeFreeError(err) }
+                    invalidateLocationSimulationSession()
+                    throw IdeviceGatewayError(.serviceError, reason: "Legacy location simulation set failed: \(msg)")
+                }
+                return
+            }
+            throw dvtErr
+        }
+    }
+
+    private func syncClearSimulatedLocation() throws {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
+        try verifyInitialized()
+
+        if let legacy = legacyLocationSimHandle {
+            defer { invalidateLocationSimulationSession() }
+            if let err = lockdown_location_simulation_clear(legacy) {
+                let msg = getErrorMessage(from: err)
+                defer { safeFreeError(err) }
+                throw IdeviceGatewayError(.serviceError, reason: "Failed to clear legacy simulated location: \(msg)")
+            }
+            return
+        }
+
+        // Reuse existing DVT handle or open a temporary one so clear works even after app restart
+        let locSim: OpaquePointer
+        if let existing = locationSimHandle {
+            locSim = existing
+        } else if pairingFileType == .rppairing {
+            locSim = try ensureDvtLocationSessionRPPairing()
+        } else {
+            locSim = try ensureDvtLocationSessionLockdown()
+        }
+
+        defer { invalidateLocationSimulationSession() }
+        if let clearErr = location_simulation_clear(locSim) {
+            let msg = getErrorMessage(from: clearErr)
+            defer { safeFreeError(clearErr) }
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to clear simulated location: \(msg)")
+        }
+    }
 }
 
 // Async FFI Dispatcher Extensions
 extension IdeviceGateway {
     public func start(pairingFileContent: String, preferred: PairingProtocol?) async throws {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncStart(pairingFileContent: pairingFileContent, preferred: preferred)
         }
     }
 
     public func fetchUDID() async throws -> String {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncFetchUDID()
         }
     }
 
     public func getLockdownValue(key: String) async throws -> String {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncGetLockdownValue(key: key)
         }
     }
@@ -2372,7 +2732,7 @@ extension IdeviceGateway {
     }
 
     public func performHeartbeat(interval: UInt64) async throws -> UInt64 {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             var newInterval: UInt64 = 0
             try self.syncPerformHeartbeat(interval: interval, newInterval: &newInterval)
             return newInterval > 0 ? newInterval : 1000
@@ -2380,19 +2740,19 @@ extension IdeviceGateway {
     }
 
     public func mountPersonalizedDdi(image: Data, trustcache: Data, manifest: Data) async throws {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncMountPersonalizedDdi(image: image, trustcache: trustcache, manifest: manifest)
         }
     }
 
     public func isDDIMounted() async throws -> Bool {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncIsDDIMounted()
         }
     }
 
     public func mountDeveloperImage(image: Data, signature: Data) async throws {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncMountDeveloperImage(image: image, signature: signature)
         }
     }
@@ -2458,8 +2818,20 @@ extension IdeviceGateway {
     }
 
     public func wipeContainer(identifier: String) async throws {
-        try await withFFIDispatch {
+        try await withFFIDispatch(on: ffiQueue) {
             try self.syncWipeContainer(identifier: identifier)
+        }
+    }
+
+    public func setSimulatedLocation(latitude: Double, longitude: Double) async throws {
+        try await withFFIDispatch(on: ffiQueue) {
+            try self.syncSetSimulatedLocation(latitude: latitude, longitude: longitude)
+        }
+    }
+
+    public func clearSimulatedLocation() async throws {
+        try await withFFIDispatch(on: ffiQueue) {
+            try self.syncClearSimulatedLocation()
         }
     }
 }

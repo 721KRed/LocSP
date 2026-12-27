@@ -1548,4 +1548,12 @@ extension LibimobiledeviceGateway {
             try self.syncWipeContainer(identifier: identifier)
         }
     }
+
+    public func setSimulatedLocation(latitude: Double, longitude: Double) async throws {
+        throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "setSimulatedLocation requires the .idevice backend")
+    }
+
+    public func clearSimulatedLocation() async throws {
+        throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "clearSimulatedLocation requires the .idevice backend")
+    }
 }

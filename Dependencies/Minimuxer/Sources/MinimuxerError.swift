@@ -39,6 +39,7 @@ public enum MinimuxerError: Error, Equatable, CustomStringConvertible, Localized
     case createSoftwareTunnel(String)
     case createRemoteServer(String)
     case createProcessControl(String)
+    case locationSimulation(String)
 
     case getLockdownValue(String)
     case fetchUDID(String)
@@ -91,6 +92,7 @@ public enum MinimuxerError: Error, Equatable, CustomStringConvertible, Localized
         case .createSoftwareTunnel(let r): return "CreateSoftwareTunnel: \(r)"
         case .createRemoteServer(let r): return "CreateRemoteServer: \(r)"
         case .createProcessControl(let r): return "CreateProcessControl: \(r)"
+        case .locationSimulation(let r): return "LocationSimulation: \(r)"
         case .getLockdownValue(let r): return "GetLockdownValue: \(r)"
         case .fetchUDID(let r): return "FetchUDID: \(r)"
         case .connect(let r): return "Connect: \(r)"

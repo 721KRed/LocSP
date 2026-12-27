@@ -73,6 +73,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         var mountTask: Task<Bool, Error>? = nil
         var lastDocsPath: String? = nil
         var preferredProtocol: PairingProtocol? = nil
+        var ddiMountedConfirmed: Bool = false
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
@@ -334,6 +335,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // mark ready!
         await state.with {
             $0.status = .stopped
+            $0.ddiMountedConfirmed = false
         }
     }
     
@@ -370,8 +372,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     private func ensureDDIMounted() async throws(MinimuxerError) {
+        if await state.with({ $0.ddiMountedConfirmed }) {
+            return
+        }
         let isMounted = (try? await self.gateway.isDDIMounted()) ?? false
         if isMounted {
+            await state.with { $0.ddiMountedConfirmed = true }
             return
         }
         guard let mountPath = await state.lastDocsPath else
@@ -379,8 +385,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             let activeProtocol = self.gateway.pairingFileType
             throw MinimuxerError.mount(protocol: activeProtocol, reason: "DDI mount path not set")
         }
-        verboseLog("[minimuxer] DDI not mounted, mounting now before launching debug session...")
+        verboseLog("[minimuxer] DDI not mounted, mounting now before launching developer service...")
         try await self.mountDDI(docsPath: mountPath)
+        await state.with { $0.ddiMountedConfirmed = true }
     }
 
     
@@ -519,6 +526,24 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     func afcGetFileInfo(bundleId: String, path: String) async throws(MinimuxerError) -> (isDirectory: Bool, fileSize: Int64) {
         try await runWithChecks("while getting AFC file info", catchAll: MinimuxerError.createAfc) {
             try await self.gateway.afcGetFileInfo(bundleId: bundleId, path: path)
+        }
+    }
+
+    func setSimulatedLocation(latitude: Double, longitude: Double) async throws(MinimuxerError) {
+        try await runWithChecks("while setting simulated location", catchAll: MinimuxerError.locationSimulation) {
+            try await self.ensureDDIMounted()
+            do {
+                try await self.gateway.setSimulatedLocation(latitude: latitude, longitude: longitude)
+            } catch {
+                await self.state.with { $0.ddiMountedConfirmed = false }
+                throw error
+            }
+        }
+    }
+
+    func clearSimulatedLocation() async throws(MinimuxerError) {
+        try await runWithChecks("while clearing simulated location", catchAll: MinimuxerError.locationSimulation) {
+            try await self.gateway.clearSimulatedLocation()
         }
     }
 }

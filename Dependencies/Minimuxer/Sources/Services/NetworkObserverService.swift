@@ -104,7 +104,10 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 return
                 
             case .localVPN:
-                verboseLog("[minimuxer] [net] retrive the first uTun vpn interface info")
+                verboseLog("[minimuxer] [net] retrieve the first uTun vpn interface info")
+                let overrideIp = await manager.overridePeerIp
+                let isOverridden = !(overrideIp ?? "").isEmpty
+
                 if let info = await manager.vpnIface {
                     verboseLog("""
                     [minimuxer] [net] vpn interface detected
@@ -116,9 +119,6 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                       • destinationGatewayIPs: [\(info.destinationGatewayIPs.map { $0.description }.joined(separator: ", "))]
                     
                     """)
-
-                    let overrideIp = await manager.overridePeerIp
-                    let isOverridden = !(overrideIp ?? "").isEmpty
 
                     let effectiveIp = await isOverridden
                             ? (manager.isOverridePeerIpReachable ? overrideIp : nil)            // when override active, we don't question user intent
@@ -135,6 +135,10 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                         self.proxyServer.notifyDeviceDetached()
                     }
 
+                } else if isOverridden, let overrideIp, await manager.isOverridePeerIpReachable {
+                    verboseLog("[minimuxer] [net] no IPv4-only uTun matched, using reachable overridePeer: '\(overrideIp)'")
+                    await self.endpoint.update(overrideIp)
+                    self.proxyServer.notifyDeviceAttached(tunnelPeerIp: overrideIp)
                 } else {
                     verboseLog("[minimuxer] [net] no local VPN interface detected")
                     await self.endpoint.clear()

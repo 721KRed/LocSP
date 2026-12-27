@@ -3,20 +3,45 @@ import CoreLocation
 import Combine
 import Minimuxer
 
+enum PreferredPairingProtocol: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case rppairing = "rppairing"
+    case lockdown = "lockdown"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Automatico (SideStore)"
+        case .rppairing: return "RemotePairing (RPPairing)"
+        case .lockdown: return "Lockdown (.mobiledevicepairing)"
+        }
+    }
+}
+
+enum ConnectionHealth: Equatable {
+    case noPairing
+    case checking
+    case ready(protocolName: String, peerIP: String)
+    case warning(String)
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+}
+
 enum LocSPError: LocalizedError {
-    case invalidPairingFile
+    case invalidPairingFile(String)
     case minimuxerFailed(String)
-    case pythonInitFailed(String)
     case commandFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .invalidPairingFile:
-            return "File di pairing non valido o illeggibile."
+        case .invalidPairingFile(let detail):
+            return "File di pairing non valido: \(detail)"
         case .minimuxerFailed(let detail):
-            return "Errore Minimuxer: \(detail)"
-        case .pythonInitFailed(let detail):
-            return "Errore Python: \(detail)"
+            return "Connessione SideStore/Minimuxer: \(detail)"
         case .commandFailed(let msg):
             return "Errore GPS: \(msg)"
         }
@@ -25,10 +50,9 @@ enum LocSPError: LocalizedError {
 
 private final class LocSPConnectionBindingState: @unchecked Sendable {
     private let lock = NSLock()
-    var mode: DeviceConnectionMode = .localVPN
-    // Match SideStore: an empty override lets Minimuxer discover the VPN peer.
-    var overridePeerIp: String = UserDefaults.standard.string(forKey: "TunnelOverridePeerIp") ?? ""
-    var remoteServerIp: String = UserDefaults.standard.string(forKey: "RemoteServerIp") ?? "10.7.0.1"
+    var mode: DeviceConnectionMode
+    var overridePeerIp: String
+    var remoteServerIp: String
     var tunnelIfaceIp: String?
     var tunnelIfaceSubnetMask: String?
     var tunnelPeerIp: String?
@@ -37,16 +61,51 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
     var overrideTunnelPeerReachable: Bool = false
     var remoteReachable: Bool = false
 
+    init() {
+        let savedMode = UserDefaults.standard.string(forKey: "LocSPConnectionMode")
+        if savedMode == DeviceConnectionMode.remoteServer.rawValue {
+            self.mode = .remoteServer
+        } else {
+            self.mode = .localVPN
+        }
+        // Match SideStore: empty override lets Minimuxer auto-discover the VPN peer IP.
+        self.overridePeerIp = UserDefaults.standard.string(forKey: "TunnelOverridePeerIp") ?? ""
+        self.remoteServerIp = UserDefaults.standard.string(forKey: "RemoteServerIp") ?? "10.7.0.1"
+    }
+
+    func updateConfig(mode: DeviceConnectionMode, overridePeerIp: String, remoteServerIp: String) {
+        lock.withLock {
+            self.mode = mode
+            self.overridePeerIp = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.remoteServerIp = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        UserDefaults.standard.set(mode.rawValue, forKey: "LocSPConnectionMode")
+        UserDefaults.standard.set(self.overridePeerIp, forKey: "TunnelOverridePeerIp")
+        UserDefaults.standard.set(self.remoteServerIp, forKey: "RemoteServerIp")
+    }
+
+    func currentSettings() -> (mode: DeviceConnectionMode, overridePeerIp: String, remoteServerIp: String) {
+        lock.withLock { (mode, overridePeerIp, remoteServerIp) }
+    }
+
     func resolvedPeerIP() -> String? {
         lock.withLock {
-            let override = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !override.isEmpty, overrideTunnelPeerReachable {
-                return override
+            switch mode {
+            case .localVPN:
+                let override = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !override.isEmpty, overrideTunnelPeerReachable {
+                    return override
+                }
+                if tunnelPeerReachable {
+                    return tunnelPeerIp
+                }
+                return nil
+            case .remoteServer:
+                let remote = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (!remote.isEmpty && remoteReachable) ? remote : nil
+            case .notConfigured:
+                return nil
             }
-            if tunnelPeerReachable {
-                return tunnelPeerIp
-            }
-            return nil
         }
     }
 
@@ -94,23 +153,62 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
 
 @MainActor
 final class LocationManager: ObservableObject {
-    @Published var hasPairingFile = false
+    // Pairing files (SideStore naming convention)
+    @Published var hasRemotePairingFile = false
+    @Published var hasLockdownPairingFile = false
+    @Published var preferredProtocol: PreferredPairingProtocol
+    @Published var activeProtocol: PairingProtocol = .unknown
+
+    // Connection & DDI status
+    @Published var connectionHealth: ConnectionHealth = .noPairing
+    @Published var connectionMode: DeviceConnectionMode
+    @Published var overridePeerIp: String
+    @Published var remoteServerIp: String
+    @Published var detectedPeerIP: String?
+    @Published var isDDIMounted = false
+    @Published var isMountingDDI = false
+
+    // Wireless pairing (SideStore on-device pairing)
+    @Published var isWirelessPairingActive = false
+    @Published var wirelessPairingPin: String?
+    @Published var wirelessPairingStatus = ""
+
+    // GPS simulation state
     @Published var isSimulating = false
     @Published var isWalkingRoute = false
     @Published var isBusy = false
     @Published var currentSimulatedCoordinate: CLLocationCoordinate2D?
+    @Published var routeProgress: Double = 0
+    @Published var remainingDistanceMeters: Double = 0
     @Published var statusMessage = ""
 
-    private var walkTask: Task<Void, Never>?
+    var hasAnyPairingFile: Bool {
+        hasRemotePairingFile || hasLockdownPairingFile
+    }
+
+    var activePairingLabel: String {
+        switch activeProtocol {
+        case .rppairing: return "RemotePairing"
+        case .lockdown: return "Lockdown"
+        case .unknown:
+            if hasRemotePairingFile { return "RemotePairing" }
+            if hasLockdownPairingFile { return "Lockdown" }
+            return "Nessun pairing"
+        }
+    }
+
     private let bindingState = LocSPConnectionBindingState()
     private var minimuxerStarted = false
-    private var activeGPSEndpoint: (host: String, port: UInt16)?
+    private var startedPairingProtocol: PairingProtocol = .unknown
+    private var statusCancellable: AnyCancellable?
+    private var singlePointTask: Task<Void, Never>?
+    private var walkTask: Task<Void, Never>?
 
     private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    // Minimuxer e il bridge GPS devono usare il record RemotePairing, non Lockdown.
+    // Same file names used by SideStore 0.7+ / Minimuxer
     private var remotePairingFileURL: URL {
         documentsURL.appendingPathComponent("PairingFile_RemoteRP.plist")
     }
@@ -119,13 +217,75 @@ final class LocationManager: ObservableObject {
         documentsURL.appendingPathComponent("PairingFile_Lockdown.plist")
     }
 
-    @Published var hasLockdownPairingFile = false
-
     init() {
-        hasPairingFile = FileManager.default.fileExists(atPath: remotePairingFileURL.path)
-        hasLockdownPairingFile = FileManager.default.fileExists(atPath: lockdownPairingFileURL.path)
+        let savedPref = UserDefaults.standard.string(forKey: "LocSPPreferredPairingProtocol")
+        self.preferredProtocol = PreferredPairingProtocol(rawValue: savedPref ?? "") ?? .auto
+
+        let settings = bindingState.currentSettings()
+        self.connectionMode = settings.mode
+        self.overridePeerIp = settings.overridePeerIp
+        self.remoteServerIp = settings.remoteServerIp
+
         Minimuxer.shared.set(MinimuxerParams(backend: .idevice))
+        reloadPairingFilePresence()
+        observeMinimuxerStatus()
+
+        if hasAnyPairingFile {
+            Task {
+                await self.refreshConnectionStatus()
+            }
+        } else {
+            connectionHealth = .noPairing
+            statusMessage = "Importa un file di pairing di SideStore (o usa il Pairing Wireless) e attiva LocalDevVPN."
+        }
     }
+
+    private func observeMinimuxerStatus() {
+        statusCancellable = Minimuxer.shared.core.statusPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    let peer = self.bindingState.resolvedPeerIP() ?? "connesso"
+                    self.detectedPeerIP = self.bindingState.resolvedPeerIP()
+                    self.activeProtocol = Minimuxer.shared.core.pairingFileType
+                    self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: peer)
+                case .failure(let err):
+                    if self.hasAnyPairingFile {
+                        self.connectionHealth = .warning(self.friendlyMinimuxerMessage(err))
+                    } else {
+                        self.connectionHealth = .noPairing
+                    }
+                }
+            }
+    }
+
+    private func reloadPairingFilePresence() {
+        let fm = FileManager.default
+        hasRemotePairingFile = fm.fileExists(atPath: remotePairingFileURL.path)
+        hasLockdownPairingFile = fm.fileExists(atPath: lockdownPairingFileURL.path)
+    }
+
+    private func resolveSelectedPairingFile() -> (url: URL, protocolType: PairingProtocol)? {
+        switch preferredProtocol {
+        case .auto:
+            // SideStore default on iOS 17+: prefer RemotePairing when available, fallback to Lockdown
+            if hasRemotePairingFile {
+                return (remotePairingFileURL, .rppairing)
+            }
+            if hasLockdownPairingFile {
+                return (lockdownPairingFileURL, .lockdown)
+            }
+            return nil
+        case .rppairing:
+            return hasRemotePairingFile ? (remotePairingFileURL, .rppairing) : nil
+        case .lockdown:
+            return hasLockdownPairingFile ? (lockdownPairingFileURL, .lockdown) : nil
+        }
+    }
+
+    // MARK: - SideStore Pairing Import & Management
 
     func savePairingFile(from sourceURL: URL) {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
@@ -134,120 +294,306 @@ final class LocationManager: ObservableObject {
         }
 
         do {
-            let data = try Data(contentsOf: sourceURL)
-            guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-                throw LocSPError.invalidPairingFile
-            }
-            let keys = Set(plist.keys)
-            let remoteKeys: Set<String> = ["private_key", "public_key", "identifier"]
-            let lockdownKeys: Set<String> = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey", "HostID", "RootCertificate", "UDID", "EscrowBag", "HostCertificate", "DeviceCertificate"]
-            let isRemote = remoteKeys.isSubset(of: keys)
-            let isLockdown = lockdownKeys.isSubset(of: keys)
-
-            guard isRemote || isLockdown else { throw LocSPError.invalidPairingFile }
-            guard !(isRemote && isLockdown) else {
-                throw LocSPError.commandFailed("Il file contiene entrambi i protocolli. Importa separatamente il plist RemotePairing e quello Lockdown.")
+            let rawData = try Data(contentsOf: sourceURL)
+            guard let rawPlist = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] else {
+                throw LocSPError.invalidPairingFile("Il file selezionato non è una property list (.plist / .mobiledevicepairing / .rppairing) valida.")
             }
 
-            // Normalizza anche i plist binari in XML UTF-8: Minimuxer e Python
-            // leggono lo stesso contenuto senza dipendere dal formato originale.
-            let normalizedData = try PropertyListSerialization.data(
-                fromPropertyList: plist,
-                format: .xml,
-                options: 0
-            )
-            let destination = isRemote ? remotePairingFileURL : lockdownPairingFileURL
-            try normalizedData.write(to: destination, options: .atomic)
+            // Normalize binary or XML plist into UTF-8 XML for SideStore's PairingFileParser
+            let xmlData = try PropertyListSerialization.data(fromPropertyList: rawPlist, format: .xml, options: 0)
+            guard let xmlContent = String(data: xmlData, encoding: .utf8) else {
+                throw LocSPError.invalidPairingFile("Codifica UTF-8 non riuscita.")
+            }
+
+            var savedRemote = false
+            var savedLockdown = false
+
+            if let rpFile = try? PairingFileParser.parse(content: xmlContent, preferred: .rppairing) {
+                try rpFile.rawData.write(to: remotePairingFileURL, options: .atomic)
+                savedRemote = true
+            }
+
+            if let ldFile = try? PairingFileParser.parse(content: xmlContent, preferred: .lockdown) {
+                try ldFile.rawData.write(to: lockdownPairingFileURL, options: .atomic)
+                savedLockdown = true
+            }
+
+            guard savedRemote || savedLockdown else {
+                // Trigger PairingFileParser once without preference to get its exact diagnostic message
+                do {
+                    _ = try PairingFileParser.parse(content: xmlContent, preferred: nil)
+                } catch {
+                    throw LocSPError.invalidPairingFile(error.localizedDescription)
+                }
+                throw LocSPError.invalidPairingFile("Formato pairing non riconosciuto.")
+            }
+
+            reloadPairingFilePresence()
             minimuxerStarted = false
-            if isRemote {
-                hasPairingFile = true
-                statusMessage = "RemotePairing importato. È il file necessario per il GPS."
+            isDDIMounted = false
+
+            if savedRemote && savedLockdown {
+                statusMessage = "Pairing completo importato (RemotePairing + Lockdown, stile SideStore)."
+            } else if savedRemote {
+                statusMessage = "Pairing RemotePairing importato correttamente."
             } else {
-                hasLockdownPairingFile = true
-                statusMessage = "Lockdown importato. Per avviare il GPS serve anche RemotePairing."
+                statusMessage = "Pairing Lockdown (.mobiledevicepairing) importato correttamente."
+            }
+
+            Task {
+                await self.restartMinimuxerAndRefresh()
             }
         } catch {
             statusMessage = "Importazione pairing fallita: \(error.localizedDescription)"
         }
     }
 
-    private func ensureMinimuxerReady(pairingPath: String) async throws -> (host: String, port: UInt16) {
-        guard let pairingContent = try? String(contentsOfFile: pairingPath, encoding: .utf8),
-              !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw LocSPError.invalidPairingFile
+    func setPreferredProtocol(_ newProtocol: PreferredPairingProtocol) {
+        preferredProtocol = newProtocol
+        UserDefaults.standard.set(newProtocol.rawValue, forKey: "LocSPPreferredPairingProtocol")
+        minimuxerStarted = false
+        Task {
+            await self.restartMinimuxerAndRefresh()
         }
-        guard let plistData = pairingContent.data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
-              Set(["private_key", "public_key", "identifier"]).isSubset(of: Set(plist.keys)) else {
-            throw LocSPError.commandFailed("Manca il pairing RemotePairing. Importa il plist che contiene private_key, public_key e identifier (non il Lockdown plist).")
+    }
+
+    func deletePairingFiles(protocolType: PairingProtocol? = nil) {
+        let fm = FileManager.default
+        if protocolType == nil || protocolType == .rppairing {
+            try? fm.removeItem(at: remotePairingFileURL)
+        }
+        if protocolType == nil || protocolType == .lockdown {
+            try? fm.removeItem(at: lockdownPairingFileURL)
+        }
+        reloadPairingFilePresence()
+        minimuxerStarted = false
+        isDDIMounted = false
+
+        Task {
+            try? await Minimuxer.shared.core.stop()
+            if self.hasAnyPairingFile {
+                await self.refreshConnectionStatus()
+            } else {
+                self.activeProtocol = .unknown
+                self.detectedPeerIP = nil
+                self.connectionHealth = .noPairing
+                self.statusMessage = "File di pairing rimossi."
+            }
+        }
+    }
+
+    func saveConnectionSettings(mode: DeviceConnectionMode, overridePeerIp: String, remoteServerIp: String) {
+        self.connectionMode = mode
+        self.overridePeerIp = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.remoteServerIp = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        bindingState.updateConfig(mode: mode, overridePeerIp: self.overridePeerIp, remoteServerIp: self.remoteServerIp)
+
+        Task {
+            await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
+            await self.refreshConnectionStatus()
+        }
+    }
+
+    // MARK: - SideStore Wireless Pairing
+
+    func startWirelessPairing() {
+        guard !isWirelessPairingActive else { return }
+        isWirelessPairingActive = true
+        wirelessPairingPin = nil
+        wirelessPairingStatus = "Avvio servizio Bonjour per pairing wireless (stile SideStore)..."
+
+        let wp = Minimuxer.shared.wirelessPair
+        wp.onReadyToPair = { [weak self] serviceID, port in
+            Task { @MainActor in
+                guard let self else { return }
+                self.wirelessPairingStatus = "In ascolto su porta \(port) (\(serviceID)). Avvia l'abbinamento dalle impostazioni di sistema."
+            }
+        }
+        wp.onPinReceived = { [weak self] pin in
+            Task { @MainActor in
+                guard let self else { return }
+                self.wirelessPairingPin = pin
+                self.wirelessPairingStatus = "Inserisci il PIN mostrato qui sotto per completare il pairing."
+            }
+        }
+
+        wp.start(
+            hostName: "LocSP",
+            hostModel: MinimuxerConstants.defaultHostModel,
+            outPath: documentsURL.path,
+            resolveFileName: { _, _ in "PairingFile_RemoteRP.plist" }
+        ) { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isWirelessPairingActive = false
+                switch result {
+                case .success(let record):
+                    self.wirelessPairingPin = nil
+                    self.wirelessPairingStatus = "Pairing wireless completato con \(record.name)!"
+                    self.reloadPairingFilePresence()
+                    self.minimuxerStarted = false
+                    self.statusMessage = "RemotePairing salvato tramite Pairing Wireless."
+                    Task {
+                        await self.restartMinimuxerAndRefresh()
+                    }
+                case .failure(let error):
+                    self.wirelessPairingPin = nil
+                    self.wirelessPairingStatus = "Pairing wireless interrotto: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func stopWirelessPairing() {
+        Minimuxer.shared.wirelessPair.stop()
+        isWirelessPairingActive = false
+        wirelessPairingPin = nil
+        wirelessPairingStatus = "Pairing wireless annullato."
+    }
+
+    // MARK: - Minimuxer Lifecycle & Readiness
+
+    private func restartMinimuxerAndRefresh() async {
+        if minimuxerStarted {
+            try? await Minimuxer.shared.core.stop()
+            minimuxerStarted = false
+        }
+        await refreshConnectionStatus()
+    }
+
+    private func ensureMinimuxerReady() async throws {
+        guard let selected = resolveSelectedPairingFile() else {
+            throw LocSPError.invalidPairingFile("Nessun file di pairing disponibile per il protocollo selezionato (\(preferredProtocol.displayName)).")
+        }
+
+        guard let pairingContent = try? String(contentsOf: selected.url, encoding: .utf8),
+              !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LocSPError.invalidPairingFile("Il file di pairing salvato è vuoto o illeggibile.")
         }
 
         await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
 
-        if !minimuxerStarted {
-            let docsPath = documentsURL.path
+        if !minimuxerStarted || startedPairingProtocol != selected.protocolType {
+            if minimuxerStarted {
+                try? await Minimuxer.shared.core.stop()
+                minimuxerStarted = false
+            }
             do {
                 try await Minimuxer.shared.core.start(
                     pairingFile: pairingContent,
-                    mountPath: docsPath,
-                    preferred: .rppairing
+                    mountPath: documentsURL.path,
+                    preferred: selected.protocolType
                 )
                 minimuxerStarted = true
+                startedPairingProtocol = selected.protocolType
+                activeProtocol = Minimuxer.shared.core.pairingFileType
             } catch let mmError as MinimuxerError {
-                throw LocSPError.minimuxerFailed(Minimuxer.shared.core.describeError(mmError))
+                throw LocSPError.minimuxerFailed(friendlyMinimuxerMessage(mmError))
             } catch {
                 throw LocSPError.minimuxerFailed(error.localizedDescription)
             }
         }
 
-        // Same readiness gate used by SideStore: do not start the GPS bridge
-        // unless Minimuxer confirms that the VPN peer and pairing are usable.
-        // Give Network.framework a short window to publish the VPN path after start().
-        var readinessFailure = "Minimuxer non risulta pronto."
+        // Give NetworkObserverService / LocalDevVPN a short window to publish the route after start().
+        // withNetworkCheck: false allows GPS spoofing on both Wi-Fi and Cellular + LocalDevVPN.
+        var lastFailure = "Minimuxer non risulta pronto."
         for attempt in 0..<8 {
             await Minimuxer.shared.network.refreshEndpoint()
-            switch await Minimuxer.shared.core.isReady(withNetworkCheck: true) {
+            switch await Minimuxer.shared.core.isReady(withNetworkCheck: false, withDDIMountCheck: false) {
             case .success(true):
-                guard let peerIP = bindingState.resolvedPeerIP(), !peerIP.isEmpty else {
-                    throw LocSPError.minimuxerFailed(
-                        "Minimuxer è pronto ma non ha fornito un IP peer utilizzabile."
-                    )
-                }
-                let remotePairingPort = Minimuxer.shared.gateway.servicePort
-                guard remotePairingPort > 0 else {
-                    throw LocSPError.minimuxerFailed("Porta RemotePairing non valida.")
-                }
-                return (peerIP, remotePairingPort)
+                let peer = bindingState.resolvedPeerIP() ?? "connesso"
+                detectedPeerIP = bindingState.resolvedPeerIP()
+                activeProtocol = Minimuxer.shared.core.pairingFileType
+                connectionHealth = .ready(protocolName: activePairingLabel, peerIP: peer)
+                return
             case .success(false):
-                readinessFailure = "Minimuxer non risulta pronto."
+                lastFailure = "Minimuxer non risulta pronto."
             case .failure(let error):
-                readinessFailure = Minimuxer.shared.core.describeError(error)
+                lastFailure = friendlyMinimuxerMessage(error)
             }
 
             if attempt < 7 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
-        throw LocSPError.minimuxerFailed(readinessFailure)
+
+        connectionHealth = .warning(lastFailure)
+        throw LocSPError.minimuxerFailed(lastFailure)
     }
 
-    func startSimulation(lat: Double, lon: Double) {
-        guard hasPairingFile, !isBusy else { return }
-        isBusy = true
-        statusMessage = "Verifica connessione Minimuxer e avvio GPS..."
+    func refreshConnectionStatus() async {
+        guard hasAnyPairingFile else {
+            connectionHealth = .noPairing
+            detectedPeerIP = nil
+            isDDIMounted = false
+            return
+        }
+
+        connectionHealth = .checking
+        do {
+            try await ensureMinimuxerReady()
+            let mounted = (try? await Minimuxer.shared.core.isDDIMounted()) ?? false
+            isDDIMounted = mounted
+            if !isSimulating && !isWalkingRoute {
+                let peer = detectedPeerIP ?? "VPN"
+                statusMessage = mounted
+                    ? "Pronto (\(activePairingLabel) su \(peer) • DDI montato)"
+                    : "Pronto (\(activePairingLabel) su \(peer) • DDI verrà montato automaticamente)"
+            }
+        } catch {
+            isDDIMounted = false
+            if !isSimulating && !isWalkingRoute {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func mountDDIManually() {
+        guard hasAnyPairingFile, !isMountingDDI else { return }
+        isMountingDDI = true
+        statusMessage = "Download e montaggio Developer Disk Image (DDI)..."
 
         Task {
-            defer { self.isBusy = false }
-            let path = remotePairingFileURL.path
+            defer { self.isMountingDDI = false }
             do {
-                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
-                try await PythonGPSBridge.shared.setLocation(
-                    pairingPath: path, lat: lat, lon: lon,
-                    host: endpoint.host, port: endpoint.port
-                )
+                try await ensureMinimuxerReady()
+                _ = try await Minimuxer.shared.core.mountDDI(docsPath: documentsURL.path)
+                self.isDDIMounted = true
+                self.statusMessage = "Developer Disk Image montato correttamente."
+            } catch let mmError as MinimuxerError {
+                self.statusMessage = "Errore montaggio DDI: \(friendlyMinimuxerMessage(mmError))"
+            } catch {
+                self.statusMessage = "Errore montaggio DDI: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Native Location Simulation (Single Point & Route)
+
+    func startSimulation(lat: Double, lon: Double) {
+        guard hasAnyPairingFile else { return }
+        stopRouteWalk()
+        singlePointTask?.cancel()
+        isBusy = true
+        statusMessage = isDDIMounted
+            ? "Invio posizione GPS..."
+            : "Connessione Minimuxer, montaggio DDI e avvio GPS..."
+
+        singlePointTask = Task {
+            defer { self.isBusy = false }
+            do {
+                try await ensureMinimuxerReady()
+                try Task.checkCancellation()
+                try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
+                self.isDDIMounted = true
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                 self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
+            } catch is CancellationError {
+                return
+            } catch let mmError as MinimuxerError {
+                self.isSimulating = false
+                self.statusMessage = "Errore GPS: \(friendlyMinimuxerMessage(mmError))"
             } catch {
                 self.isSimulating = false
                 self.statusMessage = error.localizedDescription
@@ -256,21 +602,26 @@ final class LocationManager: ObservableObject {
     }
 
     func updateLocation(lat: Double, lon: Double) {
-        guard hasPairingFile, !isBusy else { return }
+        guard hasAnyPairingFile else { return }
+        stopRouteWalk()
+        singlePointTask?.cancel()
         isBusy = true
 
-        Task {
+        singlePointTask = Task {
             defer { self.isBusy = false }
-            let path = remotePairingFileURL.path
             do {
-                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
-                try await PythonGPSBridge.shared.setLocation(
-                    pairingPath: path, lat: lat, lon: lon,
-                    host: endpoint.host, port: endpoint.port
-                )
+                try await ensureMinimuxerReady()
+                try Task.checkCancellation()
+                try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
+                self.isDDIMounted = true
                 self.isSimulating = true
                 self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                 self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
+            } catch is CancellationError {
+                return
+            } catch let mmError as MinimuxerError {
+                self.isSimulating = false
+                self.statusMessage = "Errore GPS: \(friendlyMinimuxerMessage(mmError))"
             } catch {
                 self.isSimulating = false
                 self.statusMessage = error.localizedDescription
@@ -279,16 +630,28 @@ final class LocationManager: ObservableObject {
     }
 
     func startRouteWalk(coordinates: [CLLocationCoordinate2D], speedMetersPerSecond: Double) {
-        guard hasPairingFile, !isBusy, coordinates.count >= 2 else { return }
+        guard hasAnyPairingFile, coordinates.count >= 2 else { return }
         stopRouteWalk()
+        singlePointTask?.cancel()
         isBusy = true
-        statusMessage = "Avvio percorso..."
+        statusMessage = isDDIMounted
+            ? "Avvio percorso..."
+            : "Preparazione Minimuxer e montaggio DDI..."
 
-        Task {
-            let path = remotePairingFileURL.path
+        let updateIntervalSeconds = 1.0
+        let interpolated = Self.interpolateRoute(
+            coordinates: coordinates,
+            stepMeters: max(1.0, speedMetersPerSecond * updateIntervalSeconds)
+        )
+        let totalDistance = Self.totalDistance(of: interpolated)
+
+        walkTask = Task {
             do {
-                let endpoint = try await ensureMinimuxerReady(pairingPath: path)
-                self.activeGPSEndpoint = endpoint
+                try await ensureMinimuxerReady()
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                self.isBusy = false
+                return
             } catch {
                 self.isBusy = false
                 self.statusMessage = error.localizedDescription
@@ -298,46 +661,51 @@ final class LocationManager: ObservableObject {
             self.isBusy = false
             self.isSimulating = true
             self.isWalkingRoute = true
-            guard let endpoint = self.activeGPSEndpoint else {
-                self.isWalkingRoute = false
-                self.isSimulating = false
-                self.statusMessage = "Endpoint GPS non disponibile."
-                return
-            }
+            self.routeProgress = 0
+            self.remainingDistanceMeters = totalDistance
 
-            walkTask = Task {
-                var index = 0
-                while !Task.isCancelled && index < coordinates.count {
-                    let coord = coordinates[index]
+            var coveredDistance: Double = 0
+
+            for index in 0..<interpolated.count {
+                if Task.isCancelled { break }
+                let coord = interpolated[index]
+
+                do {
+                    try await Minimuxer.shared.core.setSimulatedLocation(
+                        latitude: coord.latitude,
+                        longitude: coord.longitude
+                    )
+                    self.isDDIMounted = true
+                    self.currentSimulatedCoordinate = coord
+                    self.remainingDistanceMeters = max(0, totalDistance - coveredDistance)
+                    self.routeProgress = totalDistance > 0 ? min(1.0, coveredDistance / totalDistance) : 1.0
+                    self.statusMessage = String(format: "In movimento: %.5f, %.5f", coord.latitude, coord.longitude)
+                } catch let mmError as MinimuxerError {
+                    self.statusMessage = "Percorso interrotto: \(friendlyMinimuxerMessage(mmError))"
+                    break
+                } catch {
+                    self.statusMessage = "Percorso interrotto: \(error.localizedDescription)"
+                    break
+                }
+
+                if index + 1 < interpolated.count {
+                    let next = interpolated[index + 1]
+                    let segmentDist = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+                        .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
+                    coveredDistance += segmentDist
+                    let delaySeconds = max(0.25, segmentDist / max(speedMetersPerSecond, 0.5))
                     do {
-                        try await PythonGPSBridge.shared.setLocation(
-                            pairingPath: path,
-                            lat: coord.latitude,
-                            lon: coord.longitude,
-                            host: endpoint.host,
-                            port: endpoint.port
-                        )
-                        self.currentSimulatedCoordinate = coord
-                        self.statusMessage = String(format: "In cammino: %.5f, %.5f", coord.latitude, coord.longitude)
+                        try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
                     } catch {
-                        self.statusMessage = error.localizedDescription
                         break
                     }
+                }
+            }
 
-                    if index + 1 < coordinates.count {
-                        let next = coordinates[index + 1]
-                        let loc1 = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-                        let loc2 = CLLocation(latitude: next.latitude, longitude: next.longitude)
-                        let dist = loc1.distance(from: loc2)
-                        let delaySeconds = max(0.25, dist / max(speedMetersPerSecond, 0.5))
-                        try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-                    }
-                    index += 1
-                }
-                self.isWalkingRoute = false
-                if !Task.isCancelled {
-                    self.statusMessage = "Percorso completato."
-                }
+            self.isWalkingRoute = false
+            if !Task.isCancelled && self.routeProgress >= 0.99 {
+                self.remainingDistanceMeters = 0
+                self.statusMessage = "Percorso completato (posizione mantenuta a destinazione)."
             }
         }
     }
@@ -350,200 +718,95 @@ final class LocationManager: ObservableObject {
 
     func stopSimulation() {
         stopRouteWalk()
-        guard !isBusy else { return }
+        singlePointTask?.cancel()
+        singlePointTask = nil
         isBusy = true
+        statusMessage = "Ripristino posizione GPS reale..."
 
         Task {
             defer { self.isBusy = false }
-            try? await PythonGPSBridge.shared.clearLocation()
-            if minimuxerStarted {
-                try? await Minimuxer.shared.core.stop()
-                minimuxerStarted = false
+            do {
+                if hasAnyPairingFile {
+                    try await ensureMinimuxerReady()
+                    try await Minimuxer.shared.core.clearSimulatedLocation()
+                }
+                self.isSimulating = false
+                self.currentSimulatedCoordinate = nil
+                self.routeProgress = 0
+                self.remainingDistanceMeters = 0
+                self.statusMessage = "Simulazione GPS fermata. Posizione reale ripristinata."
+            } catch let mmError as MinimuxerError {
+                self.isSimulating = false
+                self.currentSimulatedCoordinate = nil
+                self.statusMessage = "Simulazione interrotta (avviso reset: \(friendlyMinimuxerMessage(mmError)))"
+            } catch {
+                self.isSimulating = false
+                self.currentSimulatedCoordinate = nil
+                self.statusMessage = "Simulazione interrotta: \(error.localizedDescription)"
             }
-            self.isSimulating = false
-            self.currentSimulatedCoordinate = nil
-            self.statusMessage = "Simulazione GPS fermata."
         }
     }
 
-}
+    // MARK: - Helpers
 
-// MARK: - Bridge CPython con PyConfig (Python 3.13+ / iOS / LiveContainer safe)
-final class PythonGPSBridge: @unchecked Sendable {
-    static let shared = PythonGPSBridge()
-    private let queue = DispatchQueue(label: "locsp.python.runtime")
-    private var isInitialized = false
-    private var bridgeModule: UnsafeMutablePointer<PyObject>?
-
-    private init() {}
-
-    private func resolveStdlibPath(in pythonBundle: String, fileManager fm: FileManager) -> String {
-        let preferred = "\(pythonBundle)/python3.13"
-        if fm.fileExists(atPath: "\(preferred)/encodings") {
-            return preferred
+    private func friendlyMinimuxerMessage(_ error: MinimuxerError) -> String {
+        switch error {
+        case .noVPN:
+            return "LocalDevVPN / StosVPN non è attiva. Attiva la VPN locale e riprova."
+        case .invalidVPN(let reason):
+            return "Tunnel VPN non raggiungibile (\(reason)). Riavvia LocalDevVPN."
+        case .noDevice(let reason):
+            return "Dispositivo non raggiungibile sul tunnel locale (\(reason)). Verifica LocalDevVPN."
+        case .invalidPairing(let proto, let reason):
+            return "File di pairing \(proto) non accettato dal dispositivo (\(reason)). Rigeneralo come in SideStore."
+        case .mount(_, let reason):
+            return "Impossibile montare il Developer Disk Image (\(reason)). Verifica la connessione internet e la Modalità Sviluppatore."
+        case .downloadImage(let reason):
+            return "Download Developer Disk Image fallito (\(reason)). Serve connessione internet al primo avvio."
+        case .locationSimulation(let reason):
+            return "\(reason)"
+        default:
+            return Minimuxer.shared.core.describeError(error)
         }
-        if let entries = try? fm.contentsOfDirectory(atPath: pythonBundle),
-           let detected = entries.first(where: { $0.hasPrefix("python3.") && fm.fileExists(atPath: "\(pythonBundle)/\($0)/encodings") }) {
-            return "\(pythonBundle)/\(detected)"
-        }
-        return preferred
     }
 
-    private func initializeIfNeeded() throws {
-        if isInitialized { return }
+    private static func interpolateRoute(
+        coordinates: [CLLocationCoordinate2D],
+        stepMeters: Double
+    ) -> [CLLocationCoordinate2D] {
+        guard coordinates.count >= 2 else { return coordinates }
+        var result: [CLLocationCoordinate2D] = [coordinates[0]]
 
-        guard let resourcePath = Bundle.main.resourcePath else {
-            throw LocSPError.pythonInitFailed("Bundle resourcePath nil")
-        }
+        for i in 0..<(coordinates.count - 1) {
+            let start = coordinates[i]
+            let end = coordinates[i + 1]
+            let startLoc = CLLocation(latitude: start.latitude, longitude: start.longitude)
+            let endLoc = CLLocation(latitude: end.latitude, longitude: end.longitude)
+            let dist = startLoc.distance(from: endLoc)
 
-        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
-        let frameworksPath = Bundle.main.privateFrameworksPath ?? "\(Bundle.main.bundlePath)/Frameworks"
-        let pythonBundle = "\(resourcePath)/PythonBundle"
-        let fm = FileManager.default
-        let stdlib = resolveStdlibPath(in: pythonBundle, fileManager: fm)
-        let libDynload = "\(stdlib)/lib-dynload"
-        let sitePackages = "\(pythonBundle)/site-packages"
-
-        guard fm.fileExists(atPath: "\(stdlib)/encodings") else {
-            let sub = (try? fm.contentsOfDirectory(atPath: pythonBundle))?.prefix(8).joined(separator: ",") ?? "vuota"
-            throw LocSPError.pythonInitFailed("encodings mancante in \(stdlib) (PythonBundle: \(sub))")
-        }
-
-        let tmpDir = NSTemporaryDirectory()
-        setenv("TMPDIR", tmpDir, 1)
-        setenv("HOME", tmpDir, 1)
-        setenv("PYTHONDONTWRITEBYTECODE", "1", 1)
-
-        var config = PyConfig()
-        PyConfig_InitIsolatedConfig(&config)
-        config.install_signal_handlers = 0
-        config.write_bytecode = 0
-        config.user_site_directory = 0
-        config.use_environment = 0
-        config.module_search_paths_set = 1
-
-        config.home = pythonBundle.withCString { Py_DecodeLocale($0, nil) }
-        for path in [docsDir, frameworksPath, stdlib, libDynload, sitePackages, resourcePath] {
-            _ = path.withCString { PyWideStringList_Append(&config.module_search_paths, Py_DecodeLocale($0, nil)) }
-        }
-
-        let status = Py_InitializeFromConfig(&config)
-        PyConfig_Clear(&config)
-
-        if PyStatus_Exception(status) != 0 {
-            let errMsg = status.err_msg.map { String(cString: $0) } ?? "Py_InitializeFromConfig fallito"
-            throw LocSPError.pythonInitFailed(errMsg)
-        }
-
-        guard let modName = PyUnicode_FromString("gps_bridge") else {
-            throw LocSPError.pythonInitFailed("PyUnicode gps_bridge nil")
-        }
-        defer { Py_DecRef(modName) }
-
-        guard let module = PyImport_Import(modName) else {
-            let pyErr = fetchPythonError()
-            throw LocSPError.pythonInitFailed("Import gps_bridge: \(pyErr)")
-        }
-
-        self.bridgeModule = module
-        self.isInitialized = true
-    }
-
-    private func fetchPythonError() -> String {
-        guard PyErr_Occurred() != nil else { return "errore sconosciuto" }
-        var pType: UnsafeMutablePointer<PyObject>?
-        var pValue: UnsafeMutablePointer<PyObject>?
-        var pTrace: UnsafeMutablePointer<PyObject>?
-        PyErr_Fetch(&pType, &pValue, &pTrace)
-        PyErr_NormalizeException(&pType, &pValue, &pTrace)
-
-        var desc = "Eccezione Python"
-        if let val = pValue, let strObj = PyObject_Str(val), let cStr = PyUnicode_AsUTF8(strObj) {
-            desc = String(cString: cStr)
-            Py_DecRef(strObj)
-        }
-        if let pType { Py_DecRef(pType) }
-        if let pValue { Py_DecRef(pValue) }
-        if let pTrace { Py_DecRef(pTrace) }
-        return desc
-    }
-
-    func setLocation(
-        pairingPath: String,
-        lat: Double,
-        lon: Double,
-        host: String,
-        port: UInt16
-    ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                do {
-                    try self.initializeIfNeeded()
-                    guard let module = self.bridgeModule,
-                          let funcObj = PyObject_GetAttrString(module, "set_location") else {
-                        throw LocSPError.pythonInitFailed("set_location non trovata")
-                    }
-                    defer { Py_DecRef(funcObj) }
-
-                    guard let args = PyTuple_New(5),
-                          let arg0 = PyUnicode_FromString(pairingPath),
-                          let arg1 = PyFloat_FromDouble(lat),
-                          let arg2 = PyFloat_FromDouble(lon),
-                          let arg3 = PyUnicode_FromString(host),
-                          let arg4 = PyLong_FromLong(Int(port)) else {
-                        throw LocSPError.pythonInitFailed("Errore creazione argomenti")
-                    }
-                    defer { Py_DecRef(args) }
-
-                    PyTuple_SetItem(args, 0, arg0)
-                    PyTuple_SetItem(args, 1, arg1)
-                    PyTuple_SetItem(args, 2, arg2)
-                    PyTuple_SetItem(args, 3, arg3)
-                    PyTuple_SetItem(args, 4, arg4)
-
-                    guard let res = PyObject_CallObject(funcObj, args) else {
-                        let pyErr = self.fetchPythonError()
-                        throw LocSPError.commandFailed(pyErr)
-                    }
-                    defer { Py_DecRef(res) }
-
-                    if let cStr = PyUnicode_AsUTF8(res) {
-                        let output = String(cString: cStr)
-                        if output == "OK" {
-                            continuation.resume()
-                        } else {
-                            continuation.resume(throwing: LocSPError.commandFailed(output))
-                        }
-                    } else {
-                        continuation.resume(throwing: LocSPError.commandFailed("Risposta Python non valida"))
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
+            if dist <= stepMeters {
+                result.append(end)
+            } else {
+                let steps = max(1, Int(ceil(dist / stepMeters)))
+                for s in 1...steps {
+                    let t = Double(s) / Double(steps)
+                    let lat = start.latitude + (end.latitude - start.latitude) * t
+                    let lon = start.longitude + (end.longitude - start.longitude) * t
+                    result.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
                 }
             }
         }
+        return result
     }
 
-    func clearLocation() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                do {
-                    try self.initializeIfNeeded()
-                    guard let module = self.bridgeModule,
-                          let funcObj = PyObject_GetAttrString(module, "clear_location") else {
-                        continuation.resume()
-                        return
-                    }
-                    defer { Py_DecRef(funcObj) }
-
-                    if let res = PyObject_CallObject(funcObj, nil) {
-                        Py_DecRef(res)
-                    }
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
+    private static func totalDistance(of coords: [CLLocationCoordinate2D]) -> Double {
+        guard coords.count >= 2 else { return 0 }
+        var total: Double = 0
+        for i in 0..<(coords.count - 1) {
+            let a = CLLocation(latitude: coords[i].latitude, longitude: coords[i].longitude)
+            let b = CLLocation(latitude: coords[i + 1].latitude, longitude: coords[i + 1].longitude)
+            total += a.distance(from: b)
         }
+        return total
     }
 }

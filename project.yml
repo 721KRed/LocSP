@@ -15,23 +15,25 @@ targets:
     sources:
       - path: LocSP
         excludes:
-          - "Vendor/**"
-          - "PythonBundle/**"
-          - "LocSP-Bridging-Header.h"
-      - path: LocSP/PythonBundle
-        type: folder
+          - "Info.plist"
+          - "info.plist"
     dependencies:
-      - framework: LocSP/Vendor/Python.xcframework
-        embed: true
       - package: Minimuxer
         product: Minimuxer
     info:
       path: LocSP/Info.plist
       properties:
+        CFBundleDisplayName: LocSP
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "2"
         UILaunchScreen: {}
-        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e simulare la posizione GPS."
+        NSLocationWhenInUseUsageDescription: "LocSP utilizza la posizione per centrare la mappa."
+        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con LocalDevVPN e i servizi di pairing di SideStore per simulare la posizione GPS."
         NSBonjourServices:
           - "_apple-mobdev2._tcp"
+          - "_remotepairing._tcp"
+          - "_remotepairing-pairable-host._tcp"
+          - "_remotepairing-manual-pairing._tcp"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
     settings:
@@ -41,8 +43,5 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        SWIFT_OBJC_BRIDGING_HEADER: "LocSP/LocSP-Bridging-Header.h"
-        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
-        HEADER_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(inherited) -lz -lbz2 -lsqlite3 -framework Security -framework SystemConfiguration"
+        OTHER_LDFLAGS: "$(inherited) -lz -framework Security -framework SystemConfiguration"

@@ -2,23 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleExecutable</key>
-    <string>$(EXECUTABLE_NAME)</string>
-    <key>CFBundleIdentifier</key>
-    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-    <key>CFBundleDisplayName</key>
-    <string>LocSP</string>
-    <key>CFBundleName</key>
-    <string>LocSP</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>UILaunchScreen</key>
-    <dict/>
-    <key>NSLocationWhenInUseUsageDescription</key>
-    <string>LocSP utilizza la posizione per centrare la mappa.</string>
-    <key>NSLocalNetworkUsageDescription</key>
-    <string>LocSP comunica con il tunnel locale per simulare la posizione GPS.</string>
+	<key>CFBundleDisplayName</key>
+	<string>LocSP</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleName</key>
+	<string>LocSP</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.1</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_apple-mobdev2._tcp</string>
+		<string>_remotepairing._tcp</string>
+		<string>_remotepairing-pairable-host._tcp</string>
+		<string>_remotepairing-manual-pairing._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>LocSP usa la rete locale per comunicare con LocalDevVPN e i servizi di pairing di SideStore per simulare la posizione GPS.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>LocSP utilizza la posizione per centrare la mappa.</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
 </dict>
 </plist>

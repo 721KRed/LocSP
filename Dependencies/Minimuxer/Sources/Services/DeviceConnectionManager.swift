@@ -19,6 +19,8 @@ actor DeviceConnectionManager {
     private var interfacesCache: Set<NetInfo> = []
     private var connectionConfigCache: ConnectionConfigBinding?
     private var lastConnectionMode: DeviceConnectionMode? = nil
+    private var lastPairingProtocol: PairingProtocol? = nil
+    private var lastServicePort: UInt16? = nil
     
     // local vpn params
     var vpnIface: TunnelNetInfo?
@@ -92,7 +94,13 @@ actor DeviceConnectionManager {
     @discardableResult
     func refresh(quietScan: Bool = false) async -> Bool {
         let connectionMode = getPreferredConnectionMode()
-        defer { lastConnectionMode = connectionMode }
+        let currentProtocol = gateway.pairingFileType
+        let currentPort = gateway.servicePort
+        defer {
+            lastConnectionMode = connectionMode
+            lastPairingProtocol = gateway.pairingFileType
+            lastServicePort = gateway.servicePort
+        }
 
         switch connectionMode {
             case .notConfigured:
@@ -126,7 +134,9 @@ actor DeviceConnectionManager {
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
                 let isReportedIpUnchanged = lastReportedPeer == reportedPeerIp
+                let isProtocolUnchanged = lastPairingProtocol == currentProtocol && lastServicePort == currentPort
                 if lastConnectionMode == connectionMode &&
+                    isProtocolUnchanged &&
                     lastInterfacesCache == interfacesCache &&
                     isOverrideIpUnchanged && isDerivedIpUnchanged && isReportedIpUnchanged &&
                     lastIsDerivedPeerIpReachable == isDerivedPeerIpReachable &&
@@ -168,7 +178,8 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let reachable = await tcpProbe(serverIp)
-                if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
+                let isProtocolUnchanged = lastPairingProtocol == currentProtocol && lastServicePort == currentPort
+                if self.lastConnectionMode == connectionMode && isProtocolUnchanged && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
                 }

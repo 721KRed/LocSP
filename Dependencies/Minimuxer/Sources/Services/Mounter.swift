@@ -26,7 +26,7 @@ final internal class Mounter {
     }
 
     @discardableResult
-    @concurrent func mount(docsPath: String) async throws -> Bool {
+    func mount(docsPath: String) async throws -> Bool {
 
         let path = docsPath.hasPrefix("file://") ? String(docsPath.dropFirst(7)) : docsPath
         let dmgDocsPath = (path.hasSuffix("/") ? String(path.dropLast()) : path) + "/DMG"

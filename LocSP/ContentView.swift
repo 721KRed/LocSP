@@ -1,6 +1,5 @@
 import SwiftUI
 import MapKit
-import UniformTypeIdentifiers
 
 enum SpoofMode: String, CaseIterable {
     case singlePoint = "Punto Fisso"
@@ -23,7 +22,12 @@ enum TravelSpeed: String, CaseIterable {
 
 struct ContentView: View {
     @StateObject private var locationManager = LocationManager()
-    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var cameraPosition: MapCameraPosition = .region(
+        MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: 41.9028, longitude: 12.4964),
+            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+        )
+    )
 
     // Modalità e coordinate
     @State private var spoofMode: SpoofMode = .singlePoint
@@ -38,8 +42,11 @@ struct ContentView: View {
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
 
-    // Importazione pairing file
-    @State private var showingFileImporter = false
+    // Fogli & inserimento manuale coordinate
+    @State private var showingPairingSettings = false
+    @State private var showingManualCoords = false
+    @State private var manualLatText = ""
+    @State private var manualLonText = ""
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -67,6 +74,7 @@ struct ContentView: View {
                                 .fill(.blue)
                                 .frame(width: 16, height: 16)
                                 .overlay(Circle().stroke(.white, lineWidth: 2))
+                                .shadow(radius: 3)
                         }
                     }
 
@@ -98,43 +106,71 @@ struct ContentView: View {
                 controlPanelView
             }
         }
-        .sheet(isPresented: $showingFileImporter) {
-            PairingDocumentPicker { url in
-            locationManager.savePairingFile(from: url)
+        .sheet(isPresented: $showingPairingSettings) {
+            PairingSettingsView(locationManager: locationManager)
+        }
+        .alert("Inserisci Coordinate", isPresented: $showingManualCoords) {
+            TextField("Latitudine (es. 41.9028)", text: $manualLatText)
+                .keyboardType(.numbersAndPunctuation)
+            TextField("Longitudine (es. 12.4964)", text: $manualLonText)
+                .keyboardType(.numbersAndPunctuation)
+            Button("Imposta") {
+                applyManualCoordinates()
             }
+            Button("Annulla", role: .cancel) {}
+        } message: {
+            Text("Inserisci latitudine e longitudine in gradi decimali.")
         }
     }
 
     // MARK: - Barra di Ricerca
     private var searchBarView: some View {
         VStack(spacing: 6) {
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
-                TextField(
-                    spoofMode == .singlePoint ? "Cerca luogo o indirizzo..." : "Cerca destinazione percorso...",
-                    text: $searchText
-                )
-                .textFieldStyle(.plain)
-                .submitLabel(.search)
-                .onSubmit {
-                    performSearch()
-                }
+            HStack(spacing: 8) {
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField(
+                        spoofMode == .singlePoint ? "Cerca luogo o indirizzo..." : "Cerca destinazione percorso...",
+                        text: $searchText
+                    )
+                    .textFieldStyle(.plain)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        performSearch()
+                    }
 
-                if !searchText.isEmpty {
-                    Button(action: {
-                        searchText = ""
-                        searchResults = []
-                    }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
+                    if isSearching {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if !searchText.isEmpty {
+                        Button(action: {
+                            searchText = ""
+                            searchResults = []
+                        }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
+                .padding(12)
+                .background(.ultraThinMaterial)
+                .cornerRadius(14)
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+
+                Button {
+                    showingPairingSettings = true
+                } label: {
+                    Image(systemName: locationManager.connectionHealth.isReady ? "link.circle.fill" : "gearshape.fill")
+                        .font(.title3)
+                        .foregroundColor(connectionAccentColor)
+                        .frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial)
+                        .cornerRadius(14)
+                        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                }
+                .accessibilityLabel("Impostazioni Pairing SideStore")
             }
-            .padding(12)
-            .background(.ultraThinMaterial)
-            .cornerRadius(14)
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
 
             if !searchResults.isEmpty {
                 ScrollView {
@@ -177,35 +213,36 @@ struct ContentView: View {
     private var controlPanelView: some View {
         VStack(spacing: 12) {
             HStack {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Circle()
-                        .fill(locationManager.hasPairingFile ? Color.green : Color.orange)
-                        .frame(width: 9, height: 9)
+                        .fill(connectionAccentColor)
+                        .frame(width: 10, height: 10)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(locationManager.hasPairingFile ? "RemotePairing OK" : "RemotePairing mancante")
+                        Text(pairingSummaryTitle)
                             .font(.caption)
-                            .fontWeight(.medium)
-                        Text(locationManager.hasLockdownPairingFile ? "Lockdown importato (opzionale)" : "Lockdown opzionale")
+                            .fontWeight(.semibold)
+                        Text(pairingSummarySubtitle)
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                 }
 
                 Spacer()
 
-                Button(action: { showingFileImporter = true }) {
-                    Label("Importa plist", systemImage: "doc.badge.plus")
-                        .font(.caption)
-                        .fontWeight(.semibold)
+                Button {
+                    showingPairingSettings = true
+                } label: {
+                    Label(
+                        locationManager.hasAnyPairingFile ? "Pairing" : "Configura",
+                        systemImage: locationManager.hasAnyPairingFile ? "slider.horizontal.3" : "doc.badge.plus"
+                    )
+                    .font(.caption)
+                    .fontWeight(.semibold)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-
-            Text("Per il GPS importa il plist RemotePairing. Il Lockdown plist è separato e non serve per avviare la simulazione.")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
 
             Picker("Modalità", selection: $spoofMode) {
                 ForEach(SpoofMode.allCases, id: \.self) { mode in
@@ -226,20 +263,48 @@ struct ContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-            }
 
-            VStack(spacing: 2) {
-                Text(String(format: "Partenza: %.5f, %.5f", selectedCoordinate.latitude, selectedCoordinate.longitude))
-                    .font(.caption2.monospaced())
-                    .foregroundColor(.secondary)
-                if spoofMode == .routeWalk, let dest = destinationCoordinate {
-                    Text(String(format: "Destinazione: %.5f, %.5f", dest.latitude, dest.longitude))
+                if locationManager.isWalkingRoute {
+                    VStack(spacing: 4) {
+                        ProgressView(value: locationManager.routeProgress)
+                            .tint(.blue)
+                        HStack {
+                            Text(String(format: "Avanzamento: %d%%", Int(locationManager.routeProgress * 100)))
+                            Spacer()
+                            Text(formattedDistance(locationManager.remainingDistanceMeters))
+                        }
                         .font(.caption2.monospaced())
-                        .foregroundColor(.green)
+                        .foregroundColor(.secondary)
+                    }
                 }
             }
 
-            HStack(spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "Partenza: %.5f, %.5f", selectedCoordinate.latitude, selectedCoordinate.longitude))
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
+                    if spoofMode == .routeWalk, let dest = destinationCoordinate {
+                        Text(String(format: "Destinazione: %.5f, %.5f", dest.latitude, dest.longitude))
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.green)
+                    }
+                }
+                Spacer()
+                Button {
+                    manualLatText = String(format: "%.6f", selectedCoordinate.latitude)
+                    manualLonText = String(format: "%.6f", selectedCoordinate.longitude)
+                    showingManualCoords = true
+                } label: {
+                    Image(systemName: "location.viewfinder")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .accessibilityLabel("Inserisci coordinate manualmente")
+            }
+
+            HStack(spacing: 10) {
                 Button(action: {
                     if spoofMode == .singlePoint {
                         locationManager.startSimulation(lat: selectedCoordinate.latitude, lon: selectedCoordinate.longitude)
@@ -247,14 +312,21 @@ struct ContentView: View {
                         locationManager.startRouteWalk(coordinates: routeCoordinates, speedMetersPerSecond: travelSpeed.metersPerSecond)
                     }
                 }) {
-                    Text(primaryButtonTitle)
-                        .fontWeight(.semibold)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                    HStack(spacing: 6) {
+                        if locationManager.isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                        Text(primaryButtonTitle)
+                            .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!locationManager.hasPairingFile || locationManager.isBusy || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
-                
+                .disabled(!locationManager.hasAnyPairingFile || locationManager.isBusy || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
+
                 if locationManager.isSimulating || locationManager.isWalkingRoute {
                     Button(action: {
                         locationManager.stopSimulation()
@@ -266,6 +338,18 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
+                } else if locationManager.hasAnyPairingFile {
+                    Button(action: {
+                        locationManager.stopSimulation()
+                    }) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .fontWeight(.semibold)
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(locationManager.isBusy)
+                    .accessibilityLabel("Ripristina GPS reale")
                 }
             }
 
@@ -274,6 +358,7 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding()
@@ -284,6 +369,41 @@ struct ContentView: View {
         .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
     }
 
+    // MARK: - Computed Labels
+
+    private var connectionAccentColor: Color {
+        switch locationManager.connectionHealth {
+        case .ready: return .green
+        case .checking: return .blue
+        case .noPairing: return .orange
+        case .warning: return .red
+        }
+    }
+
+    private var pairingSummaryTitle: String {
+        switch locationManager.connectionHealth {
+        case .ready(let proto, _):
+            return "SideStore \(proto) OK"
+        case .checking:
+            return "Connessione Minimuxer..."
+        case .noPairing:
+            return "Pairing SideStore mancante"
+        case .warning:
+            return locationManager.hasAnyPairingFile ? "VPN / Minimuxer non pronto" : "Pairing mancante"
+        }
+    }
+
+    private var pairingSummarySubtitle: String {
+        if let peer = locationManager.detectedPeerIP {
+            let ddiText = locationManager.isDDIMounted ? "DDI attivo" : "DDI auto"
+            return "Tunnel \(peer) • \(ddiText)"
+        }
+        if locationManager.hasAnyPairingFile {
+            return "Attiva LocalDevVPN / StosVPN"
+        }
+        return "Importa .mobiledevicepairing / .rppairing o usa Wireless"
+    }
+
     private var primaryButtonTitle: String {
         if spoofMode == .singlePoint {
             return locationManager.isSimulating ? "Aggiorna Posizione" : "Simula Posizione"
@@ -292,13 +412,33 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Funzioni Ricerca e Calcolo Percorso
+    // MARK: - Funzioni Ricerca, Coordinate e Percorso
+
+    private func applyManualCoordinates() {
+        let cleanLat = manualLatText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
+        let cleanLon = manualLonText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
+        guard let lat = Double(cleanLat), let lon = Double(cleanLon),
+              (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon) else {
+            locationManager.statusMessage = "Coordinate non valide. Usa valori tra -90/90 e -180/180."
+            return
+        }
+        let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        selectedCoordinate = coord
+        cameraPosition = .region(MKCoordinateRegion(center: coord, span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)))
+        if locationManager.isSimulating && spoofMode == .singlePoint {
+            locationManager.updateLocation(lat: coord.latitude, lon: coord.longitude)
+        }
+    }
+
     private func performSearch() {
-        guard !searchText.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return }
+        isSearching = true
         let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = searchText
+        request.naturalLanguageQuery = query
         let search = MKLocalSearch(request: request)
         search.start { response, _ in
+            self.isSearching = false
             self.searchResults = response?.mapItems ?? []
         }
     }
@@ -329,12 +469,24 @@ struct ContentView: View {
         request.transportType = .walking
 
         let directions = MKDirections(request: request)
-        directions.calculate { response, _ in
-            guard let route = response?.routes.first else { return }
+        directions.calculate { response, error in
+            guard let route = response?.routes.first else {
+                if let error {
+                    self.locationManager.statusMessage = "Calcolo percorso fallito: \(error.localizedDescription)"
+                }
+                return
+            }
             self.routePolyline = route.polyline
             self.routeCoordinates = route.polyline.coordinates
             self.cameraPosition = .rect(route.polyline.boundingMapRect.insetBy(dx: -500, dy: -500))
         }
+    }
+
+    private func formattedDistance(_ meters: Double) -> String {
+        if meters >= 1000 {
+            return String(format: "%.2f km rimasti", meters / 1000.0)
+        }
+        return String(format: "%.0f m rimasti", meters)
     }
 
     private func hideKeyboard() {
@@ -347,37 +499,5 @@ extension MKPolyline {
         var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: pointCount)
         getCoordinates(&coords, range: NSRange(location: 0, length: pointCount))
         return coords
-    }
-}
-
-struct PairingDocumentPicker: UIViewControllerRepresentable {
-    var onPick: (URL) -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let types: [UTType] = [.data, .propertyList, .xml, .plainText]
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-        picker.delegate = context.coordinator
-        picker.allowsMultipleSelection = false
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick)
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-
-        init(onPick: @escaping (URL) -> Void) {
-            self.onPick = onPick
-        }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first {
-                onPick(url)
-            }
-        }
     }
 }

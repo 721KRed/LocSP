@@ -124,6 +124,9 @@ public protocol MinimuxerAPI: AnyObject {
     func afcListDirectory(bundleId: String, path: String) async throws -> [String]
     func afcReadFile(bundleId: String, path: String) async throws -> Data
     func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64)
+
+    func setSimulatedLocation(latitude: Double, longitude: Double) async throws
+    func clearSimulatedLocation() async throws
 }
 
 public extension MinimuxerAPI {
