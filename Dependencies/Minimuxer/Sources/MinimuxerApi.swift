@@ -497,4 +497,8 @@ public extension WirelessPairAPI {
 }
 
 public typealias MinimuxerConstants = MinimuxerCommon.MinimuxerConstants
+public typealias PairingProtocol = MinimuxerCommon.PairingProtocol
+public typealias PairingFileParser = MinimuxerCommon.PairingFileParser
+public typealias PairingFile = MinimuxerCommon.PairingFile
+public typealias PairingError = MinimuxerCommon.PairingError
 
