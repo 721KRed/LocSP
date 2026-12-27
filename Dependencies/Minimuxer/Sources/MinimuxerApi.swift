@@ -8,7 +8,7 @@
 
 import Foundation
 import Combine
-import Network
+public import Network
 public import MinimuxerCommon
 public import DeviceGatewayAPI
 import IdeviceGateway

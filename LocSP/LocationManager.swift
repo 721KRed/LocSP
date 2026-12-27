@@ -1,6 +1,7 @@
 import Foundation
 import CoreLocation
 import Combine
+import Network
 import Minimuxer
 
 enum PreferredPairingProtocol: String, CaseIterable, Identifiable {
@@ -272,30 +273,34 @@ final class LocationManager: ObservableObject {
         pathCancellable = Minimuxer.shared.network.pathPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard let self else { return }
-                self.updateNetworkTransportLabel()
-                LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateNetworkTransportLabel()
+                    LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
+                }
             }
 
         statusCancellable = Minimuxer.shared.core.statusPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] result in
-                guard let self else { return }
-                self.updateNetworkTransportLabel()
-                switch result {
-                case .success:
-                    let peer = self.bindingState.resolvedPeerIP() ?? "connesso"
-                    self.detectedPeerIP = self.bindingState.resolvedPeerIP()
-                    self.activeProtocol = Minimuxer.shared.core.pairingFileType
-                    self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: peer)
-                    self.hasActiveError = false
-                    LocSPLogger.shared.log(.info, category: "Minimuxer", "Stato pronto: protocol=\(self.activePairingLabel), peer=\(peer), net=\(self.networkTransportLabel)")
-                case .failure(let err):
-                    if self.hasAnyPairingFile {
-                        self.connectionHealth = .warning(self.friendlyMinimuxerMessage(err))
-                        LocSPLogger.shared.log(.warn, category: "Minimuxer", "Stato non pronto: \(Minimuxer.shared.core.describeError(err))")
-                    } else {
-                        self.connectionHealth = .noPairing
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateNetworkTransportLabel()
+                    switch result {
+                    case .success:
+                        let peer = self.bindingState.resolvedPeerIP() ?? "connesso"
+                        self.detectedPeerIP = self.bindingState.resolvedPeerIP()
+                        self.activeProtocol = Minimuxer.shared.core.pairingFileType
+                        self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: peer)
+                        self.hasActiveError = false
+                        LocSPLogger.shared.log(.info, category: "Minimuxer", "Stato pronto: protocol=\(self.activePairingLabel), peer=\(peer), net=\(self.networkTransportLabel)")
+                    case .failure(let err):
+                        if self.hasAnyPairingFile {
+                            self.connectionHealth = .warning(self.friendlyMinimuxerMessage(err))
+                            LocSPLogger.shared.log(.warn, category: "Minimuxer", "Stato non pronto: \(Minimuxer.shared.core.describeError(err))")
+                        } else {
+                            self.connectionHealth = .noPairing
+                        }
                     }
                 }
             }
@@ -557,7 +562,7 @@ final class LocationManager: ObservableObject {
             hostName: "LocSP",
             hostModel: MinimuxerConstants.defaultHostModel,
             outPath: documentsURL.path,
-            resolveFileName: { _, _ in "PairingFile_RemoteRP.plist" }
+            resolveFileName: { @Sendable _, _ in "PairingFile_RemoteRP.plist" }
         ) { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import Minimuxer
 
@@ -228,11 +229,11 @@ struct PairingSettingsView: View {
 
             if draftMode == .localVPN {
                 TextField("Override Peer IP (opzionale, vuoto = auto)", text: $draftOverrideIP)
-                    .keyboardType(.decimalPad)
+                    .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
             } else {
                 TextField("IP Server Remoto (es. 10.7.0.1)", text: $draftRemoteIP)
-                    .keyboardType(.decimalPad)
+                    .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
             }
 
@@ -306,7 +307,7 @@ struct PairingSettingsView: View {
             }
 
             if !savedLogFiles.isEmpty {
-                ForEach(savedLogFiles.prefix(8), id: \.self) { url in
+                ForEach(Array(savedLogFiles.prefix(8)), id: \.self) { url in
                     Button {
                         selectedLogItem = IdentifiableLogURL(url: url)
                     } label: {

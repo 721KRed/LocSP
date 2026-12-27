@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MapKit
 
 enum SpoofMode: String, CaseIterable {
@@ -466,17 +467,20 @@ struct ContentView: View {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
         let search = MKLocalSearch(request: request)
-        search.start { response, error in
-            self.isSearching = false
-            if let error {
+        Task { @MainActor in
+            defer { self.isSearching = false }
+            do {
+                let response = try await search.start()
+                self.searchResults = response.mapItems
+            } catch {
                 let logURL = self.locationManager.logErrorReport(
                     context: "performSearch",
                     error: error,
                     extra: ["Query": query]
                 )
                 self.locationManager.statusMessage = "Ricerca fallita: \(error.localizedDescription) • Log: \(logURL.lastPathComponent)"
+                self.searchResults = []
             }
-            self.searchResults = response?.mapItems ?? []
         }
     }
 
@@ -506,21 +510,21 @@ struct ContentView: View {
         request.transportType = .walking
 
         let directions = MKDirections(request: request)
-        directions.calculate { response, error in
-            guard let route = response?.routes.first else {
-                if let error {
-                    let logURL = self.locationManager.logErrorReport(
-                        context: "calculateRoute",
-                        error: error,
-                        targetCoordinate: dest
-                    )
-                    self.locationManager.statusMessage = "Calcolo percorso fallito: \(error.localizedDescription) • Log: \(logURL.lastPathComponent)"
-                }
-                return
+        Task { @MainActor in
+            do {
+                let response = try await directions.calculate()
+                guard let route = response.routes.first else { return }
+                self.routePolyline = route.polyline
+                self.routeCoordinates = route.polyline.coordinates
+                self.cameraPosition = .rect(route.polyline.boundingMapRect.insetBy(dx: -500, dy: -500))
+            } catch {
+                let logURL = self.locationManager.logErrorReport(
+                    context: "calculateRoute",
+                    error: error,
+                    targetCoordinate: dest
+                )
+                self.locationManager.statusMessage = "Calcolo percorso fallito: \(error.localizedDescription) • Log: \(logURL.lastPathComponent)"
             }
-            self.routePolyline = route.polyline
-            self.routeCoordinates = route.polyline.coordinates
-            self.cameraPosition = .rect(route.polyline.boundingMapRect.insetBy(dx: -500, dy: -500))
         }
     }
 

@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 import Minimuxer
 
 struct LocSPDiagnosticSnapshot: Sendable {
@@ -397,7 +396,7 @@ final class LocSPLogger: @unchecked Sendable {
         uname(&sysinfo)
         return withUnsafePointer(to: &sysinfo.machine) {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) {
-                String(validatingUTF8: $0) ?? "Unknown"
+                String(cString: $0)
             }
         }
     }
