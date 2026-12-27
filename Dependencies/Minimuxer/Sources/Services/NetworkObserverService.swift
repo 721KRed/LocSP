@@ -143,7 +143,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                     verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(selected.label)' -> \(selected.ip)")
                     await self.endpoint.update(selected.ip)
                     self.proxyServer.notifyDeviceAttached(tunnelPeerIp: selected.ip)
-                } else if self.connectionManager.gateway.hasActiveTunnel,
+                } else if await manager.gateway.hasActiveTunnel,
                           self.isUTunAvailable,
                           let existingIp = try? await self.endpoint.ip() {
                     verboseLog("[minimuxer] [net] preserving live RSD tunnel on existing endpoint \(existingIp) (VPN still up)")
