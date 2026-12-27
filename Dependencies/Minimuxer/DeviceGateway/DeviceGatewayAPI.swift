@@ -25,6 +25,7 @@ public struct PairedDeviceRecord: Sendable {
 
 public protocol DeviceGatewayAPI: AnyObject, Sendable {
     var requiresUsbmuxd: Bool { get }
+    var hasActiveTunnel: Bool { get }
     var pairingFileType: PairingProtocol { get }
     var pairingFileData: Data? { get }
     var pairingDataDict: [String: any Sendable]? { get }
@@ -94,5 +95,9 @@ public extension DeviceGatewayAPI {
     // Active service port for the currently loaded pairing file mode
     var servicePort: UInt16 {
         getPort(for: pairingFileType)
+    }
+
+    var hasActiveTunnel: Bool {
+        false
     }
 }

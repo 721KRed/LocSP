@@ -38,6 +38,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     public let requiresUsbmuxd: Bool = false
     var lastError: Error? = nil
 
+    public var hasActiveTunnel: Bool {
+        ffiLock.lock()
+        defer { ffiLock.unlock() }
+        return (adapter != nil && handshake != nil) ||
+               (lockdownLocationAdapter != nil && lockdownLocationHandshake != nil) ||
+               locationSimHandle != nil
+    }
+
     private func getRustPlistString(_ node: plist_t) -> String? {
         var valPtr: UnsafeMutablePointer<Int8>? = nil
         plist_get_string_val(node, &valPtr)

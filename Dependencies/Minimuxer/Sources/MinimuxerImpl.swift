@@ -180,18 +180,22 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
         
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp)
-        if !peerReachable {
-            switch connectionMode {
-                case .localVPN:
-                    debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
-                    return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
-                case .remoteServer:
-                    debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
-                    return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
-                case .notConfigured:
-                    return .failure(connectionNotConfiguredError())
+        if !self.gateway.hasActiveTunnel {
+            let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+            if !peerReachable {
+                switch connectionMode {
+                    case .localVPN:
+                        debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
+                        return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
+                    case .remoteServer:
+                        debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
+                        return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
+                    case .notConfigured:
+                        return .failure(connectionNotConfiguredError())
+                }
             }
+        } else {
+            verboseLog("[minimuxer] live RSD tunnel already active on \(deviceIp) — skipping new TCP port poll and verifying over existing tunnel")
         }
 
         let deviceUDID: String

@@ -110,10 +110,19 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         }
     }
 
+    private static func isLoopbackAddress(_ ip: String) -> Bool {
+        let lower = ip.lowercased()
+        return lower == "::1"
+            || lower.hasPrefix("127.")
+            || lower == "fe80::1"
+            || lower.hasPrefix("fe80::1%")
+            || lower.hasSuffix("%lo0")
+    }
+
     func updateDiscoveredBonjourServices(_ services: [DiscoveredBonjourService]) {
         var uniqueAddrs: [String] = []
         for svc in services {
-            for addr in svc.addresses where !uniqueAddrs.contains(addr) {
+            for addr in svc.addresses where !Self.isLoopbackAddress(addr) && !uniqueAddrs.contains(addr) {
                 uniqueAddrs.append(addr)
             }
         }
@@ -210,7 +219,7 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
 
         var bonjourAddrs: [String] = []
         for svc in services {
-            for addr in svc.addresses where !bonjourAddrs.contains(addr) {
+            for addr in svc.addresses where !Self.isLoopbackAddress(addr) && !bonjourAddrs.contains(addr) {
                 bonjourAddrs.append(addr)
             }
         }
@@ -218,6 +227,8 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             lock.withLock { cachedBonjourAddresses = bonjourAddrs }
         }
 
+        // Probe VPN peers + non-loopback Bonjour addresses first; use 127.0.0.1 ONLY to confirm
+        // which dynamic port remotepairingd is listening on (never as a device endpoint IP).
         var allHosts = candidateHosts
         for addr in bonjourAddrs where !allHosts.contains(addr) {
             allHosts.append(addr)
@@ -386,10 +397,13 @@ final class LocationManager: ObservableObject {
     private let bindingState = LocSPConnectionBindingState()
     private var minimuxerStarted = false
     private var hasBoundConfig = false
+    private var isRefreshingConnection = false
     private var startedPairingProtocol: PairingProtocol = .unknown
     private var statusCancellable: AnyCancellable?
     private var pathCancellable: AnyCancellable?
     private var autoReconnectTask: Task<Void, Never>?
+    private var autoMountDDITask: Task<Void, Never>?
+    private var keepAliveTask: Task<Void, Never>?
     private var singlePointTask: Task<Void, Never>?
     private var walkTask: Task<Void, Never>?
     private var wirelessBgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -462,13 +476,33 @@ final class LocationManager: ObservableObject {
                     self.updateNetworkTransportLabel()
                     LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
 
-                    // Auto-reconnect after Airplane Mode toggle (LocationLab 4G/5G flow) or VPN toggle
-                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI {
+                    // Case 1: Tunnel ALREADY LIVE (e.g. established in Airplane Mode) and 4G/5G / Wi-Fi just came back!
+                    // Keep the live tunnel alive and automatically mount DDI once internet is ready for Apple TSS.
+                    let net = Minimuxer.shared.network
+                    let hasInternet = net.isCellularSatisfied || net.isWifiSatisfied || net.isWiredSatisfied
+                    if self.connectionHealth.isReady && Minimuxer.shared.hasActiveTunnel {
+                        self.startTunnelKeepAlive()
+                        if hasInternet && !self.isDDIMounted && !self.isMountingDDI && !self.isBusy {
+                            self.autoMountDDITask?.cancel()
+                            self.autoMountDDITask = Task { [weak self] in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                guard !Task.isCancelled, let self else { return }
+                                if self.connectionHealth.isReady && Minimuxer.shared.hasActiveTunnel && !self.isDDIMounted && !self.isMountingDDI {
+                                    LocSPLogger.shared.log(.info, category: "DDI", "Rete tornata attiva con tunnel RSD vivo: avvio montaggio automatico DDI...")
+                                    self.mountDDIManually()
+                                }
+                            }
+                        }
+                        return
+                    }
+
+                    // Case 2: Not connected yet — auto-reconnect after Airplane Mode ON or VPN toggle
+                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI && !self.isRefreshingConnection {
                         self.autoReconnectTask?.cancel()
                         self.autoReconnectTask = Task { [weak self] in
                             try? await Task.sleep(nanoseconds: 650_000_000)
                             guard !Task.isCancelled, let self else { return }
-                            if self.hasAnyPairingFile && !self.connectionHealth.isReady {
+                            if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isRefreshingConnection {
                                 await self.refreshConnectionStatus()
                             }
                         }
@@ -484,23 +518,55 @@ final class LocationManager: ObservableObject {
                     self.updateNetworkTransportLabel()
                     switch result {
                     case .success:
-                        let peer = self.bindingState.resolvedPeerIP() ?? "connesso"
-                        self.detectedPeerIP = self.bindingState.resolvedPeerIP()
+                        let peer = self.bindingState.resolvedPeerIP() ?? self.detectedPeerIP ?? "connesso"
+                        if let resolved = self.bindingState.resolvedPeerIP() {
+                            self.detectedPeerIP = resolved
+                        }
                         self.activeProtocol = Minimuxer.shared.core.pairingFileType
                         self.activeServicePort = Minimuxer.shared.currentServicePort
                         self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: "\(peer):\(self.activeServicePort)")
                         self.hasActiveError = false
+                        self.startTunnelKeepAlive()
                         LocSPLogger.shared.log(.info, category: "Minimuxer", "Stato pronto: protocol=\(self.activePairingLabel), peer=\(peer):\(self.activeServicePort), net=\(self.networkTransportLabel)")
                     case .failure(let err):
                         if self.hasAnyPairingFile {
+                            self.stopTunnelKeepAlive()
                             self.connectionHealth = .warning(self.friendlyMinimuxerMessage(err))
                             LocSPLogger.shared.log(.warn, category: "Minimuxer", "Stato non pronto: \(Minimuxer.shared.core.describeError(err))")
                         } else {
+                            self.stopTunnelKeepAlive()
                             self.connectionHealth = .noPairing
                         }
                     }
                 }
             }
+    }
+
+    private func startTunnelKeepAlive() {
+        guard keepAliveTask == nil else { return }
+        keepAliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                guard self.connectionHealth.isReady, Minimuxer.shared.hasActiveTunnel else {
+                    break
+                }
+                guard !self.isBusy, !self.isMountingDDI else { continue }
+                do {
+                    _ = try await Minimuxer.shared.core.fetchUDID()
+                    LocSPLogger.shared.log(.debug, category: "KeepAlive", "Ping tunnel RSD OK")
+                } catch {
+                    LocSPLogger.shared.log(.warn, category: "KeepAlive", "Ping tunnel RSD fallito: \(error.localizedDescription)")
+                    break
+                }
+            }
+            self?.keepAliveTask = nil
+        }
+    }
+
+    private func stopTunnelKeepAlive() {
+        keepAliveTask?.cancel()
+        keepAliveTask = nil
     }
 
     private func updateNetworkTransportLabel() {
@@ -727,6 +793,7 @@ final class LocationManager: ObservableObject {
         }
         var mergedExtra = extra
         mergedExtra["CustomRemotePairingPort"] = customRemotePairingPort > 0 ? "\(customRemotePairingPort)" : "auto (Bonjour)"
+        mergedExtra["LiveTunnelActive"] = "\(Minimuxer.shared.hasActiveTunnel)"
         mergedExtra["EMProxyEnabled"] = "\(isEMProxyEnabled) (running=\(isEMProxyRunning))"
         mergedExtra["DDICachedOffline"] = "\(isDDICachedOffline)"
         if !discoveredBonjourServices.isEmpty {
@@ -1123,11 +1190,14 @@ final class LocationManager: ObservableObject {
         // Fast path if already started & ready
         if minimuxerStarted,
            case .success(true) = await Minimuxer.shared.core.isReady(withNetworkCheck: false, withDDIMountCheck: false) {
-            let peer = bindingState.resolvedPeerIP() ?? "connesso"
-            detectedPeerIP = bindingState.resolvedPeerIP()
+            let peer = bindingState.resolvedPeerIP() ?? detectedPeerIP ?? "connesso"
+            if let resolved = bindingState.resolvedPeerIP() {
+                detectedPeerIP = resolved
+            }
             activeProtocol = Minimuxer.shared.core.pairingFileType
             activeServicePort = Minimuxer.shared.currentServicePort
             connectionHealth = .ready(protocolName: activePairingLabel, peerIP: "\(peer):\(activeServicePort)")
+            startTunnelKeepAlive()
             return
         }
 
@@ -1158,27 +1228,43 @@ final class LocationManager: ObservableObject {
     }
 
     func refreshConnectionStatus() async {
+        guard !isRefreshingConnection else { return }
+        isRefreshingConnection = true
+        defer { isRefreshingConnection = false }
+
         updateNetworkTransportLabel()
         guard hasAnyPairingFile else {
+            stopTunnelKeepAlive()
             connectionHealth = .noPairing
             detectedPeerIP = nil
             isDDIMounted = false
             return
         }
 
-        connectionHealth = .checking
+        // If a live RSD tunnel is already open, don't flash .checking or tear it down — verify directly!
+        if !Minimuxer.shared.hasActiveTunnel {
+            connectionHealth = .checking
+        }
         do {
             try await ensureMinimuxerReady()
+            startTunnelKeepAlive()
             let mounted = (try? await Minimuxer.shared.core.isDDIMounted()) ?? false
             isDDIMounted = mounted
             hasActiveError = false
             if !isSimulating && !isWalkingRoute {
                 let peer = detectedPeerIP ?? "VPN"
-                statusMessage = mounted
-                    ? "Pronto (\(activePairingLabel) • \(peer):\(activeServicePort) • \(networkTransportLabel) • DDI montato)"
-                    : "Pronto (\(activePairingLabel) • \(peer):\(activeServicePort) • \(networkTransportLabel) • DDI auto)"
+                let net = Minimuxer.shared.network
+                let isOfflineAirplane = !net.isWifiSatisfied && !net.isCellularSatisfied && !net.isWiredSatisfied
+                if mounted {
+                    statusMessage = "Pronto (\(activePairingLabel) • \(peer):\(activeServicePort) • \(networkTransportLabel) • DDI montato)"
+                } else if isOfflineAirplane {
+                    statusMessage = "Tunnel agganciato (\(peer):\(activeServicePort))! Disattiva ora Modalità Aereo per montare il DDI su 4G/5G."
+                } else {
+                    statusMessage = "Pronto (\(activePairingLabel) • \(peer):\(activeServicePort) • \(networkTransportLabel) • DDI auto)"
+                }
             }
         } catch {
+            stopTunnelKeepAlive()
             isDDIMounted = false
             let matrix = await runTCPProbeMatrix()
             let logURL = logErrorReport(context: "refreshConnectionStatus", error: error, tcpProbeMatrix: matrix)
@@ -1191,8 +1277,8 @@ final class LocationManager: ObservableObject {
     func mountDDIManually() {
         guard hasAnyPairingFile, !isMountingDDI else { return }
         isMountingDDI = true
-        statusMessage = "Download e montaggio Developer Disk Image (DDI)..."
-        LocSPLogger.shared.log(.info, category: "DDI", "Avvio montaggio manuale DDI...")
+        statusMessage = "Verifica stato e montaggio Developer Disk Image (DDI)..."
+        LocSPLogger.shared.log(.info, category: "DDI", "Avvio montaggio manuale DDI (cached=\(isDDICachedOffline), liveTunnel=\(Minimuxer.shared.hasActiveTunnel), net=\(Minimuxer.shared.network.networkSummary))")
 
         Task {
             defer {
@@ -1200,17 +1286,41 @@ final class LocationManager: ObservableObject {
                 self.refreshDDICacheStatus()
             }
             do {
-                if !self.isDDICachedOffline {
+                let net = Minimuxer.shared.network
+                let hasInternet = net.isWifiSatisfied || net.isCellularSatisfied || net.isWiredSatisfied
+
+                if !self.isDDICachedOffline && hasInternet {
                     self.statusMessage = "Download file DDI in cache offline..."
                     try? await Minimuxer.shared.core.preDownloadDDI(docsPath: documentsURL.path)
                     self.refreshDDICacheStatus()
                 }
-                self.statusMessage = "Connessione Minimuxer e montaggio DDI..."
+
+                self.statusMessage = "Verifica tunnel Minimuxer..."
                 try await ensureMinimuxerReady()
+                self.startTunnelKeepAlive()
+
+                if (try? await Minimuxer.shared.core.isDDIMounted()) == true {
+                    self.isDDIMounted = true
+                    self.hasActiveError = false
+                    self.statusMessage = "Developer Disk Image già montato e pronto."
+                    LocSPLogger.shared.log(.info, category: "DDI", "DDI già montato")
+                    return
+                }
+
+                if !hasInternet {
+                    // In Airplane Mode Apple TSS (gs.apple.com) cannot be reached to personalize the DDI ticket.
+                    // Keep the live tunnel open and let the user turn Airplane Mode OFF so auto-mount finishes on 4G/5G!
+                    self.hasActiveError = false
+                    self.statusMessage = "Tunnel VPN pronto! Disattiva ora la Modalità Aereo (senza chiudere LocSP): su 4G/5G il tunnel resterà attivo e il DDI verrà montato automaticamente."
+                    LocSPLogger.shared.log(.info, category: "DDI", "Montaggio DDI rimandato: nessuna connessione internet per Apple TSS (Modalità Aereo). Tunnel RSD mantenuto attivo.")
+                    return
+                }
+
+                self.statusMessage = "Firma Apple TSS e montaggio DDI su \(networkTransportLabel)..."
                 _ = try await Minimuxer.shared.core.mountDDI(docsPath: documentsURL.path)
                 self.isDDIMounted = true
                 self.hasActiveError = false
-                self.statusMessage = "Developer Disk Image montato correttamente."
+                self.statusMessage = "Developer Disk Image montato correttamente su \(networkTransportLabel)!"
                 LocSPLogger.shared.log(.info, category: "DDI", "Montaggio manuale DDI completato")
             } catch {
                 let matrix = await runTCPProbeMatrix()

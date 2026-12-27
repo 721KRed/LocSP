@@ -76,7 +76,9 @@ actor DeviceConnectionManager {
         let currentPort = gateway.servicePort
         var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
 
-        if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
+        // Never invoke port re-resolution / setPort while a live tunnel is already active,
+        // because setPort() invalidates the live adapter & handshake!
+        if !reachable, !gateway.hasActiveTunnel, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
             let resolved = await resolver(current)
 
@@ -123,6 +125,17 @@ actor DeviceConnectionManager {
                 let lastIsFallbackEndpointReachable = isFallbackEndpointReachable
                 // set new states
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
+
+                // CRITICAL for 4G/5G cellular (Airplane Mode -> Cellular transition):
+                // Once an encrypted RSD tunnel (adapter + handshake) is LIVE over utun, iOS stops
+                // accepting *new* TCP connections on utun4:60063 when Cellular returns, while the
+                // ALREADY-ESTABLISHED TCP tunnel inside utun4 stays open. Never tear it down just
+                // because a new TCP probe gets ECONNREFUSED while utun is still up!
+                let candidateTunnels = Self.resolveCandidateTunnels(from: interfacesCache)
+                if gateway.hasActiveTunnel && !candidateTunnels.isEmpty {
+                    debugLog("[minimuxer] [iface] live RSD tunnel active on \(candidateTunnels.map(\.name).joined(separator: ",")) — preserving current tunnel endpoint across network change")
+                    return false
+                }
                 
                 let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
                 vpnIface = resolvedTunnel
@@ -271,16 +284,30 @@ actor DeviceConnectionManager {
         return (nil, nil, false)
     }
 
+    private static func isLoopbackEndpoint(_ ip: String) -> Bool {
+        let lower = ip.lowercased()
+        return lower == "::1"
+            || lower.hasPrefix("127.")
+            || lower == "fe80::1"
+            || lower.hasPrefix("fe80::1%")
+            || lower.hasSuffix("%lo0")
+    }
+
     private func resolveFallbackEndpoint(from interfaces: Set<NetInfo>) async -> String? {
         var candidates: [String] = []
         var seen = Set<String>()
         func add(_ ip: String?) {
-            guard let ip = ip?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty, !seen.contains(ip) else { return }
+            guard let ip = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !ip.isEmpty,
+                  !Self.isLoopbackEndpoint(ip),
+                  !seen.contains(ip) else { return }
             seen.insert(ip)
             candidates.append(ip)
         }
 
-        // 1. Extra dynamic candidates (e.g., Bonjour-resolved _remotepairing._tcp. IPv4/IPv6 addresses)
+        // 1. Non-loopback Bonjour-resolved _remotepairing._tcp. IPv4/IPv6 addresses (e.g. LAN/Wi-Fi)
+        // NOTE: Loopback addresses (127.0.0.1, ::1, fe80::1%lo0) are intentionally excluded because
+        // iOS remotepairingd accepts TCP on loopback but silently drops attemptPairVerify!
         for ip in connectionConfigCache?.getExtraCandidateIps?() ?? [] {
             add(ip)
         }
@@ -291,10 +318,6 @@ actor DeviceConnectionManager {
                 add(addr.host)
             }
         }
-
-        // 3. Direct local loopback (only succeeds if iOS daemon accepts loopback on this port)
-        add("127.0.0.1")
-        add("::1")
 
         for candidate in candidates {
             if await tcpProbe(candidate) {

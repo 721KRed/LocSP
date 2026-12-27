@@ -131,7 +131,7 @@ struct PairingSettingsView: View {
                         .font(.caption)
                         .fontWeight(.semibold)
                         .foregroundColor(.orange)
-                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. In LocalDevVPN imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (e lascia Override Peer IP vuoto qui).\n3. Con LocalDevVPN attivo e Wi-Fi spento, attiva Modalità Aereo per 3 secondi, torna qui finché diventa verde, poi disattiva Modalità Aereo. In alternativa usa WireGuard + EMProxy.")
+                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. Con LocalDevVPN attivo e Wi-Fi spento, attiva Modalità Aereo per 3 secondi restando su LocSP finché diventa verde.\n3. Disattiva Modalità Aereo: ora LocSP mantiene vivo il tunnel RSD su 4G/5G e monta automaticamente il DDI non appena torna la rete mobile.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }

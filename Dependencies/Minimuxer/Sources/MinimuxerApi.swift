@@ -196,6 +196,10 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
         deviceProvider.gateway.servicePort
     }
 
+    public var hasActiveTunnel: Bool {
+        deviceProvider.gateway.hasActiveTunnel
+    }
+
     public func port(for protocolType: PairingProtocol) -> UInt16 {
         deviceProvider.gateway.getPort(for: protocolType)
     }
