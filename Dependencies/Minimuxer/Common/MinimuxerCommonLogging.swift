@@ -11,6 +11,8 @@ import Foundation
 public enum MinimuxerCommonLogging {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var _isLoggingEnabled: Bool = true
+    private nonisolated(unsafe) static var _logHandler: (@Sendable (String) -> Void)?
+    private nonisolated(unsafe) static var _nativeLogFilePath: String?
 
     public static var isLoggingEnabled: Bool {
         lock.withLock { _isLoggingEnabled }
@@ -18,6 +20,29 @@ public enum MinimuxerCommonLogging {
 
     public static func setLogging(_ enabled: Bool) {
         lock.withLock { _isLoggingEnabled = enabled }
+    }
+
+    public static func setLogHandler(_ handler: (@Sendable (String) -> Void)?) {
+        lock.withLock { _logHandler = handler }
+    }
+
+    public static var nativeLogFilePath: String? {
+        lock.withLock { _nativeLogFilePath }
+    }
+
+    public static func setNativeLogFilePath(_ path: String?) {
+        lock.withLock { _nativeLogFilePath = path }
+    }
+
+    public static func emit(level: String, message: String) {
+        if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
+            print(message, terminator: "")
+            return
+        }
+        let line = "\(getTag(level: level))\(message)"
+        print(line)
+        let handler = lock.withLock { _logHandler }
+        handler?(line)
     }
 }
 
@@ -38,21 +63,11 @@ private func getTag(level: String) -> String {
 }
 
 func debugLog(_ text: @autoclosure () -> String) {
-    let message = text()
-    if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-        print(message, terminator: "")
-    } else {
-        print("\(getTag(level: "[D]"))\(message)")
-    }
+    MinimuxerCommonLogging.emit(level: "[D]", message: text())
 }
 
 func verboseLog(_ text: @autoclosure () -> String) {
     if MinimuxerCommonLogging.isLoggingEnabled {
-        let message = text()
-        if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-            print(message, terminator: "")
-        } else {
-            print("\(getTag(level: "[V]"))\(message)")
-        }
+        MinimuxerCommonLogging.emit(level: "[V]", message: text())
     }
 }

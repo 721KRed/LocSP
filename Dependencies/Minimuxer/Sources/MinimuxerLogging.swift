@@ -25,40 +25,22 @@ public enum MinimuxerLogging {
             DeviceGatewayLogging.setLogging(enabled)
         }
     }
-}
 
-private func getFastTimestamp() -> String {
-    let now = Date()
-    let cal = Calendar.current
-    let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second, .nanosecond], from: now)
-    let ms = (comps.nanosecond ?? 0) / 1_000_000
-    return String(format: "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
-                  comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
-                  comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0,
-                  ms)
-}
+    public static func setLogHandler(_ handler: (@Sendable (String) -> Void)?) {
+        MinimuxerCommonLogging.setLogHandler(handler)
+    }
 
-private func getTag(level: String) -> String {
-    let timestamp = getFastTimestamp()
-    return "\(timestamp) \(level): "
+    public static func setNativeLogFilePath(_ path: String?) {
+        MinimuxerCommonLogging.setNativeLogFilePath(path)
+    }
 }
 
 func debugLog(_ text: @autoclosure () -> String) {
-    let message = text()
-    if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-        print(message, terminator: "")
-    } else {
-        print("\(getTag(level: "[D]"))\(message)")
-    }
+    MinimuxerCommonLogging.emit(level: "[D]", message: text())
 }
 
 func verboseLog(_ text: @autoclosure () -> String) {
     if MinimuxerLogging.isLoggingEnabled {
-        let message = text()
-        if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-            print(message, terminator: "")
-        } else {
-            print("\(getTag(level: "[V]"))\(message)")
-        }
+        MinimuxerCommonLogging.emit(level: "[V]", message: text())
     }
 }

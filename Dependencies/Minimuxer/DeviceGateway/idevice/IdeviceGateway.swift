@@ -168,14 +168,22 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     public override func setLogging(_ enabled: Bool) {
-        let lowerBoundLevel = IdeviceLogLevel(rawValue: 0)
         #if DEBUG
-        let upperBoundLevel = IdeviceLogLevel(rawValue: 5)
+        let consoleLevel = IdeviceLogLevel(rawValue: 5)
         #else
-        let upperBoundLevel = IdeviceLogLevel(rawValue: enabled ? 1 : 0)
+        let consoleLevel = IdeviceLogLevel(rawValue: enabled ? 2 : 0)
         #endif
-        // set actual logging
-        idevice_init_logger(upperBoundLevel, lowerBoundLevel, nil)
+
+        if enabled, let logPath = MinimuxerCommonLogging.nativeLogFilePath, !logPath.isEmpty {
+            let fileLevel = IdeviceLogLevel(rawValue: 4) // Debug level for rich error diagnostics
+            var pathBytes = Array(logPath.utf8CString)
+            _ = pathBytes.withUnsafeMutableBufferPointer { buf in
+                idevice_init_logger(consoleLevel, fileLevel, buf.baseAddress)
+            }
+        } else {
+            let fileLevel = IdeviceLogLevel(rawValue: 0)
+            _ = idevice_init_logger(consoleLevel, fileLevel, nil)
+        }
         super.setLogging(enabled)
     }
 

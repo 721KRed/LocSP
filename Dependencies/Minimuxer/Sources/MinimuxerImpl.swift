@@ -62,7 +62,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
 
         self.network.onNetworkChanged = { [weak self] in
             guard let self = self else { return }
-            let readyResult = await self.isReady()
+            let readyResult = await self.isReady(withNetworkCheck: false, withDDIMountCheck: false)
             debugLog("[minimuxer] [net] publishing status update to subscribers")
             self.statusSubject.send(readyResult)
         }
@@ -115,15 +115,17 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return .failure(.notStarted("Minimuxer has not been started"))
         }
 
-        // check connection status first
+        // check connection status first (supports Wi-Fi, Cellular, Wired, USB, Bridge, and active local VPN utun)
         if withNetworkCheck && !(
-            self.network.isWifiSatisfied   /* ||
-            self.network.isWiredSatisfied     ||
-            self.network.isUsbSatisfied       ||
-            self.network.isBridgeSatisfied */
+            self.network.isWifiSatisfied     ||
+            self.network.isCellularSatisfied ||
+            self.network.isWiredSatisfied    ||
+            self.network.isUsbSatisfied      ||
+            self.network.isBridgeSatisfied   ||
+            self.network.isUTunAvailable
         ){
-            debugLog("[minimuxer] minimuxer not ready: no network connection")
-            return .failure(.noConnection("No wifi interface satisfied"))
+            debugLog("[minimuxer] minimuxer not ready: no network or local VPN interface satisfied (\(self.network.networkSummary))")
+            return .failure(.noConnection("No network or VPN interface satisfied (\(self.network.networkSummary))"))
         }
 
         // check connection mode

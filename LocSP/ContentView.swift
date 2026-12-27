@@ -45,6 +45,7 @@ struct ContentView: View {
     // Fogli & inserimento manuale coordinate
     @State private var showingPairingSettings = false
     @State private var showingManualCoords = false
+    @State private var activeErrorLogItem: IdentifiableLogURL?
     @State private var manualLatText = ""
     @State private var manualLonText = ""
 
@@ -108,6 +109,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingPairingSettings) {
             PairingSettingsView(locationManager: locationManager)
+        }
+        .sheet(item: $activeErrorLogItem) { item in
+            LogViewerSheet(fileURL: item.url)
         }
         .alert("Inserisci Coordinate", isPresented: $showingManualCoords) {
             TextField("Latitudine (es. 41.9028)", text: $manualLatText)
@@ -354,11 +358,36 @@ struct ContentView: View {
             }
 
             if !locationManager.statusMessage.isEmpty {
-                Text(locationManager.statusMessage)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 6) {
+                    Text(locationManager.statusMessage)
+                        .font(.caption)
+                        .foregroundColor(locationManager.hasActiveError ? .orange : .secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if locationManager.hasActiveError, let errURL = locationManager.lastErrorLogURL {
+                        HStack(spacing: 8) {
+                            Button {
+                                activeErrorLogItem = IdentifiableLogURL(url: errURL)
+                            } label: {
+                                Label("Vedi Log Errore", systemImage: "doc.text.magnifyingglass")
+                                    .font(.caption2)
+                                    .fontWeight(.semibold)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(.orange)
+
+                            ShareLink(item: errURL) {
+                                Label("Condividi Log", systemImage: "square.and.arrow.up")
+                                    .font(.caption2)
+                                    .fontWeight(.semibold)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
             }
         }
         .padding()
@@ -396,10 +425,10 @@ struct ContentView: View {
     private var pairingSummarySubtitle: String {
         if let peer = locationManager.detectedPeerIP {
             let ddiText = locationManager.isDDIMounted ? "DDI attivo" : "DDI auto"
-            return "Tunnel \(peer) • \(ddiText)"
+            return "\(locationManager.networkTransportLabel) • \(peer) • \(ddiText)"
         }
         if locationManager.hasAnyPairingFile {
-            return "Attiva LocalDevVPN / StosVPN"
+            return "\(locationManager.networkTransportLabel) • Attiva LocalDevVPN / StosVPN"
         }
         return "Importa .mobiledevicepairing / .rppairing o usa Wireless"
     }
@@ -437,8 +466,16 @@ struct ContentView: View {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
         let search = MKLocalSearch(request: request)
-        search.start { response, _ in
+        search.start { response, error in
             self.isSearching = false
+            if let error {
+                let logURL = self.locationManager.logErrorReport(
+                    context: "performSearch",
+                    error: error,
+                    extra: ["Query": query]
+                )
+                self.locationManager.statusMessage = "Ricerca fallita: \(error.localizedDescription) • Log: \(logURL.lastPathComponent)"
+            }
             self.searchResults = response?.mapItems ?? []
         }
     }
@@ -472,7 +509,12 @@ struct ContentView: View {
         directions.calculate { response, error in
             guard let route = response?.routes.first else {
                 if let error {
-                    self.locationManager.statusMessage = "Calcolo percorso fallito: \(error.localizedDescription)"
+                    let logURL = self.locationManager.logErrorReport(
+                        context: "calculateRoute",
+                        error: error,
+                        targetCoordinate: dest
+                    )
+                    self.locationManager.statusMessage = "Calcolo percorso fallito: \(error.localizedDescription) • Log: \(logURL.lastPathComponent)"
                 }
                 return
             }

@@ -215,13 +215,14 @@ actor DeviceConnectionManager {
     }
 
     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
-        interfaces
+        let ipv4Tunnels = interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { 
-                $0.tunnelType == .utun && 
-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
-            }
-            .sorted { $0.name < $1.name }
+            .filter { $0.tunnelType == .utun && !$0.interfaceAddresses.v4.isEmpty }
+        // Prioritize IPv4-only utun interfaces (SideStore standard), then dual-stack IPv4+IPv6 utun
+        // (frequently seen on 4G/5G cellular carriers with IPv6/NAT64).
+        let ipv4Only = ipv4Tunnels.filter { $0.interfaceAddresses.v6.isEmpty }.sorted { $0.name < $1.name }
+        let dualStack = ipv4Tunnels.filter { !$0.interfaceAddresses.v6.isEmpty }.sorted { $0.name < $1.name }
+        return ipv4Only + dualStack
     }
 
     static func resolveCandidatePeers(from interfaces: Set<NetInfo>) -> [CandidatePeer] {
@@ -289,6 +290,23 @@ actor DeviceConnectionManager {
         }
         // Priority 3: Point-to-point link layer destination
         addCandidate(tunnel.linkLayerDestinationIP?.v4?.host, mask: "255.255.255.255")
+
+        // Priority 4: LocalDevVPN / StosVPN cellular fallback peer derivation
+        // On cellular networks iOS may only install a subnet route without a dedicated host peer route.
+        for addr in tunnel.interfaceAddresses.v4 {
+            let octets = addr.host.split(separator: ".")
+            if octets.count == 4, let last = Int(octets[3]) {
+                let prefix = "\(octets[0]).\(octets[1]).\(octets[2])"
+                if last == 0 || last == 2 {
+                    addCandidate("\(prefix).1", mask: addr.mask)
+                } else if last == 1 {
+                    addCandidate("\(prefix).2", mask: addr.mask)
+                }
+            }
+            if addr.host.hasPrefix("10.7.") {
+                addCandidate("10.7.0.1", mask: "255.255.255.255")
+            }
+        }
 
         return candidates
     }

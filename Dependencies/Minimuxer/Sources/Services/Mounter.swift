@@ -67,14 +67,14 @@ final internal class Mounter {
     private func performMount(major: Int, iosVersion: String?, dmgDocsPath: String) async throws {
         if major < 17, let iosVersion {
             // Pre-17: lockdown only — load DMG + signature, mount via imagemounter
-            let (dmgData, sigData) = try loadPre17Image(iosVersion: iosVersion, dmgDocsPath: dmgDocsPath)
+            let (dmgData, sigData) = try await loadPre17Image(iosVersion: iosVersion, dmgDocsPath: dmgDocsPath)
             verboseLog("[minimuxer] Uploading and mounting image (dmg=\(dmgData.count) bytes, sig=\(sigData.count) bytes)...")
             try await self.gateway.mountDeveloperImage(image: dmgData, signature: sigData)
             verboseLog("[minimuxer] Successfully mounted the image")
         } else {
             // Post-17: both RP and lockdown use mountPersonalizedDdi.
             // IdeviceGateway handles the RP vs lockdown distinction internally.
-            let (imageData, trustcacheData, manifestData) = try loadPost17Image(dmgDocsPath: dmgDocsPath)
+            let (imageData, trustcacheData, manifestData) = try await loadPost17Image(dmgDocsPath: dmgDocsPath)
             debugLog(
                 "[minimuxer] Mounting DDI " +
                 "(image=\(imageData.count) bytes, " +
@@ -86,20 +86,50 @@ final internal class Mounter {
         }
     }
 
-    private func getOrDownload(url: URL, localURL: URL) throws -> Data {
+    private func downloadData(from url: URL) async throws -> Data {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 180
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(from: url)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let msg = "HTTP \(http.statusCode) downloading \(url.absoluteString)"
+                debugLog("[minimuxer] ERROR: \(msg)")
+                throw MinimuxerError.downloadImage(msg)
+            }
+            guard !data.isEmpty else {
+                let msg = "Empty response downloading \(url.absoluteString)"
+                debugLog("[minimuxer] ERROR: \(msg)")
+                throw MinimuxerError.downloadImage(msg)
+            }
+            return data
+        } catch let err as MinimuxerError {
+            throw err
+        } catch {
+            let msg = "Failed to download \(url.lastPathComponent) from \(url.absoluteString): \(error.localizedDescription)"
+            debugLog("[minimuxer] ERROR: \(msg)")
+            throw MinimuxerError.downloadImage(msg)
+        }
+    }
+
+    private func getOrDownload(url: URL, localURL: URL) async throws -> Data {
         if FileManager.default.fileExists(atPath: localURL.path) {
             return try Data(contentsOf: localURL)
         }
-        verboseLog("[minimuxer] Downloading \(localURL.lastPathComponent)...")
-        guard let data = try? Data(contentsOf: url) else {
-            debugLog("[minimuxer] ERROR: Failed to download \(localURL.lastPathComponent)")
-            throw MinimuxerError.downloadImage("Failed to download file from \(url.absoluteString)")
-        }
-        try data.write(to: localURL)
+        verboseLog("[minimuxer] Downloading \(localURL.lastPathComponent) (cellular enabled)...")
+        let data = try await downloadData(from: url)
+        try data.write(to: localURL, options: .atomic)
+        verboseLog("[minimuxer] Saved \(localURL.lastPathComponent) (\(data.count) bytes)")
         return data
     }
 
-    private func loadPre17Image(iosVersion: String, dmgDocsPath: String) throws -> (Data, Data) {
+    private func loadPre17Image(iosVersion: String, dmgDocsPath: String) async throws -> (Data, Data) {
         let dmgURL = URL(fileURLWithPath: "\(dmgDocsPath)/\(iosVersion).dmg")
         let sigURL = URL(fileURLWithPath: "\(dmgDocsPath)/\(iosVersion).dmg.signature")
         verboseLog("[minimuxer] Pre17 DMG: \(dmgURL.path)")
@@ -107,14 +137,16 @@ final internal class Mounter {
 
         if !FileManager.default.fileExists(atPath: dmgURL.path) || !FileManager.default.fileExists(atPath: sigURL.path) {
             verboseLog("[minimuxer] Downloading iOS \(iosVersion) DMG...")
-            guard let url = URL(string: MinimuxerConstants.pre17VersionsURL),
-                  let data = try? Data(contentsOf: url),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+            guard let url = URL(string: MinimuxerConstants.pre17VersionsURL) else {
+                throw MinimuxerError.downloadImage("Invalid pre-17 versions URL")
+            }
+            let data = try await downloadData(from: url)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
                   let dmgUrlStr = json[iosVersion],
                   let dmgUrl = URL(string: dmgUrlStr) else 
             {
-                debugLog("[minimuxer] ERROR: Unable to download DMG dictionary or find version")
-                throw MinimuxerError.downloadImage("Failed to retrieve pre-17 versions plist or find iOS \(iosVersion) DMG URL")
+                debugLog("[minimuxer] ERROR: Unable to find iOS \(iosVersion) in DMG dictionary")
+                throw MinimuxerError.downloadImage("Failed to find iOS \(iosVersion) DMG URL in versions dictionary")
             }
 
             let zipURL = URL(fileURLWithPath: "\(dmgDocsPath)/dmg.zip")
@@ -124,7 +156,8 @@ final internal class Mounter {
                 try? FileManager.default.removeItem(at: tmpURL)
             }
 
-            try Data(contentsOf: dmgUrl).write(to: zipURL)
+            let zipData = try await downloadData(from: dmgUrl)
+            try zipData.write(to: zipURL, options: .atomic)
             try? FileManager.default.removeItem(at: tmpURL)
             try FileManager.default.createDirectory(at: tmpURL, withIntermediateDirectories: true)
             try FileManager.default.unzipItem(at: zipURL, to: tmpURL)
@@ -155,7 +188,7 @@ final internal class Mounter {
         return (dmgData, sigData)
     }
 
-    private func loadPost17Image(dmgDocsPath: String) throws -> (Data, Data, Data) {
+    private func loadPost17Image(dmgDocsPath: String) async throws -> (Data, Data, Data) {
         let dir = URL(fileURLWithPath: dmgDocsPath)
         guard let imgURL = URL(string: MinimuxerConstants.ddiImageURL),
               let tcURL = URL(string: MinimuxerConstants.ddiTrustcacheURL),
@@ -165,9 +198,9 @@ final internal class Mounter {
             throw MinimuxerError.downloadImage("Invalid post-17 DDI URLs configured")
         }
 
-        let imageData = try getOrDownload(url: imgURL, localURL: dir.appendingPathComponent("Image.dmg"))
-        let trustcacheData = try getOrDownload(url: tcURL, localURL: dir.appendingPathComponent("Image.dmg.trustcache"))
-        let manifestData = try getOrDownload(url: mftURL, localURL: dir.appendingPathComponent("BuildManifest.plist"))
+        let imageData = try await getOrDownload(url: imgURL, localURL: dir.appendingPathComponent("Image.dmg"))
+        let trustcacheData = try await getOrDownload(url: tcURL, localURL: dir.appendingPathComponent("Image.dmg.trustcache"))
+        let manifestData = try await getOrDownload(url: mftURL, localURL: dir.appendingPathComponent("BuildManifest.plist"))
 
         return (imageData, trustcacheData, manifestData)
     }

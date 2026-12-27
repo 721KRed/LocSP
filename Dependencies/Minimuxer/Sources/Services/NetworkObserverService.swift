@@ -191,6 +191,22 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         let path = monitor.currentPath
         return path.status == .satisfied && path.usesInterfaceType(.wifi)
     }
+
+    var isCellularSatisfied: Bool {
+        let path = monitor.currentPath
+        return path.status == .satisfied && path.usesInterfaceType(.cellular)
+    }
+
+    var networkSummary: String {
+        let path = monitor.currentPath
+        var types: [String] = []
+        if path.usesInterfaceType(.wifi) { types.append("Wi-Fi") }
+        if path.usesInterfaceType(.cellular) { types.append("Cellular") }
+        if path.usesInterfaceType(.wiredEthernet) { types.append("Wired") }
+        if path.usesInterfaceType(.other) { types.append("Other/VPN") }
+        if types.isEmpty { types.append("None") }
+        return "status=\(path.status), types=[\(types.joined(separator: ","))], expensive=\(path.isExpensive), constrained=\(path.isConstrained), utun=\(isUTunAvailable), ipsec=\(isIKEv2IPSecAvailable)"
+    }
     
     var isWiredSatisfied: Bool {
         let path = monitor.currentPath

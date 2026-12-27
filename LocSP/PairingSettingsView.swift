@@ -11,6 +11,9 @@ struct PairingSettingsView: View {
     @State private var draftOverrideIP = ""
     @State private var draftRemoteIP = "10.7.0.1"
     @State private var showDeleteConfirm = false
+    @State private var showClearLogsConfirm = false
+    @State private var selectedLogItem: IdentifiableLogURL?
+    @State private var savedLogFiles: [URL] = []
 
     var body: some View {
         NavigationStack {
@@ -20,6 +23,7 @@ struct PairingSettingsView: View {
                 wirelessPairingSection
                 connectionSection
                 ddiSection
+                logsSection
                 guideSection
             }
             .navigationTitle("Pairing SideStore")
@@ -34,11 +38,16 @@ struct PairingSettingsView: View {
                 draftMode = locationManager.connectionMode
                 draftOverrideIP = locationManager.overridePeerIp
                 draftRemoteIP = locationManager.remoteServerIp
+                reloadLogFiles()
             }
             .sheet(isPresented: $showingFileImporter) {
                 PairingDocumentPicker { url in
                     locationManager.savePairingFile(from: url)
+                    reloadLogFiles()
                 }
+            }
+            .sheet(item: $selectedLogItem) { item in
+                LogViewerSheet(fileURL: item.url)
             }
             .confirmationDialog(
                 "Rimuovere tutti i file di pairing salvati?",
@@ -50,7 +59,22 @@ struct PairingSettingsView: View {
                 }
                 Button("Annulla", role: .cancel) {}
             }
+            .confirmationDialog(
+                "Cancellare tutti i file di log salvati?",
+                isPresented: $showClearLogsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Cancella Log", role: .destructive) {
+                    locationManager.clearLogs()
+                    reloadLogFiles()
+                }
+                Button("Annulla", role: .cancel) {}
+            }
         }
+    }
+
+    private func reloadLogFiles() {
+        savedLogFiles = LocSPLogger.shared.listLogFiles()
     }
 
     // MARK: - Sections
@@ -71,12 +95,25 @@ struct PairingSettingsView: View {
                 }
                 Spacer()
                 Button {
-                    Task { await locationManager.refreshConnectionStatus() }
+                    Task {
+                        await locationManager.refreshConnectionStatus()
+                        reloadLogFiles()
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+            }
+
+            HStack {
+                Label("Rete Attiva", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption)
+                Spacer()
+                Text(locationManager.networkTransportLabel)
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
             }
         }
     }
@@ -210,9 +247,9 @@ struct PairingSettingsView: View {
                     .fontWeight(.semibold)
             }
         } header: {
-            Text("Tunnel VPN / Rete")
+            Text("Tunnel VPN / Dati Mobili / Rete")
         } footer: {
-            Text("Lascia 'Override Peer IP' vuoto per il rilevamento automatico di LocalDevVPN/StosVPN (come in SideStore). Se usi una VPN personalizzata inserisci qui l'IP peer (es. 10.7.0.1).")
+            Text("Funziona sia in Wi-Fi che su Dati Mobili (4G/5G) con LocalDevVPN/StosVPN attivo. Lascia 'Override Peer IP' vuoto per il rilevamento automatico; se il tuo operatore usa solo IPv6 o una VPN personalizzata puoi impostare 10.7.0.1.")
         }
     }
 
@@ -239,7 +276,65 @@ struct PairingSettingsView: View {
         } header: {
             Text("Developer Disk Image (iOS 17+)")
         } footer: {
-            Text("Il Developer Disk Image viene scaricato e montato automaticamente alla prima simulazione GPS (richiede connessione internet solo al primo download).")
+            Text("Il Developer Disk Image viene scaricato (anche su Dati Mobili) e montato automaticamente alla prima simulazione GPS, poi resta in cache offline.")
+        }
+    }
+
+    private var logsSection: some View {
+        Section {
+            if let lastErrURL = locationManager.lastErrorLogURL,
+               FileManager.default.fileExists(atPath: lastErrURL.path) {
+                Button {
+                    selectedLogItem = IdentifiableLogURL(url: lastErrURL)
+                } label: {
+                    Label("Apri Ultimo Log Errore", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                        .fontWeight(.semibold)
+                }
+
+                ShareLink(item: lastErrURL) {
+                    Label("Condividi Ultimo Log Errore", systemImage: "square.and.arrow.up")
+                }
+            }
+
+            Button {
+                let url = locationManager.exportDiagnosticLog()
+                reloadLogFiles()
+                selectedLogItem = IdentifiableLogURL(url: url)
+            } label: {
+                Label("Crea e Apri Snapshot Diagnostico", systemImage: "doc.text.magnifyingglass")
+            }
+
+            if !savedLogFiles.isEmpty {
+                ForEach(savedLogFiles.prefix(8), id: \.self) { url in
+                    Button {
+                        selectedLogItem = IdentifiableLogURL(url: url)
+                    } label: {
+                        HStack {
+                            Image(systemName: url.lastPathComponent.hasPrefix("locsp_error_") ? "doc.badge.ellipsis" : "doc.text")
+                                .foregroundColor(url.lastPathComponent.hasPrefix("locsp_error_") ? .red : .secondary)
+                            Text(url.lastPathComponent)
+                                .font(.caption.monospaced())
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Button(role: .destructive) {
+                    showClearLogsConfirm = true
+                } label: {
+                    Label("Cancella Log Salvati", systemImage: "trash")
+                }
+            }
+        } header: {
+            Text("Log Errori e Diagnostica")
+        } footer: {
+            Text("In caso di errore LocSP salva automaticamente un report dettagliato (rete, interfacce VPN, stato pairing, trace Minimuxer e log nativi Rust idevice) in File → Su iPhone → LocSP → locsp_last_error.log (e nella cartella Logs/). Le chiavi private non vengono mai incluse.")
         }
     }
 
@@ -247,7 +342,7 @@ struct PairingSettingsView: View {
         Section("Requisiti Rapidi") {
             Label("1. Attiva Modalità Sviluppatore in Impostazioni → Privacy e sicurezza.", systemImage: "1.circle")
                 .font(.caption)
-            Label("2. Attiva LocalDevVPN (o StosVPN) prima di simulare la posizione.", systemImage: "2.circle")
+            Label("2. Attiva LocalDevVPN (o StosVPN) sia in Wi-Fi che su Dati Mobili.", systemImage: "2.circle")
                 .font(.caption)
             Label("3. Importa lo stesso file di pairing usato da SideStore.", systemImage: "3.circle")
                 .font(.caption)
@@ -293,6 +388,51 @@ struct PairingSettingsView: View {
             return locationManager.isDDIMounted ? "DDI montato • Pronto al GPS spoofing" : "DDI verrà montato automaticamente all'avvio"
         case .warning(let detail):
             return detail
+        }
+    }
+}
+
+struct IdentifiableLogURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+struct LogViewerSheet: View {
+    let fileURL: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var logContent = ""
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView([.vertical, .horizontal]) {
+                Text(logContent)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle(fileURL.lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Chiudi") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        UIPasteboard.general.string = logContent
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    ShareLink(item: fileURL) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
+            .onAppear {
+                logContent = LocSPLogger.shared.readLog(at: fileURL)
+            }
         }
     }
 }

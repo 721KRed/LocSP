@@ -88,6 +88,18 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         lock.withLock { (mode, overridePeerIp, remoteServerIp) }
     }
 
+    func diagnosticState() -> (
+        tunnelIfaceIp: String?,
+        tunnelPeerIp: String?,
+        tunnelPeerReachable: Bool,
+        overridePeerReachable: Bool,
+        remoteReachable: Bool
+    ) {
+        lock.withLock {
+            (tunnelIfaceIp, tunnelPeerIp, tunnelPeerReachable, overrideTunnelPeerReachable, remoteReachable)
+        }
+    }
+
     func resolvedPeerIP() -> String? {
         lock.withLock {
             switch mode {
@@ -159,14 +171,20 @@ final class LocationManager: ObservableObject {
     @Published var preferredProtocol: PreferredPairingProtocol
     @Published var activeProtocol: PairingProtocol = .unknown
 
-    // Connection & DDI status
+    // Connection, Cellular & DDI status
     @Published var connectionHealth: ConnectionHealth = .noPairing
     @Published var connectionMode: DeviceConnectionMode
     @Published var overridePeerIp: String
     @Published var remoteServerIp: String
     @Published var detectedPeerIP: String?
+    @Published var networkTransportLabel: String = "Rilevamento rete..."
     @Published var isDDIMounted = false
     @Published var isMountingDDI = false
+
+    // Error log tracking
+    @Published var lastErrorLogURL: URL?
+    @Published var lastErrorDate: Date?
+    @Published var hasActiveError = false
 
     // Wireless pairing (SideStore on-device pairing)
     @Published var isWirelessPairingActive = false
@@ -201,6 +219,7 @@ final class LocationManager: ObservableObject {
     private var minimuxerStarted = false
     private var startedPairingProtocol: PairingProtocol = .unknown
     private var statusCancellable: AnyCancellable?
+    private var pathCancellable: AnyCancellable?
     private var singlePointTask: Task<Void, Never>?
     private var walkTask: Task<Void, Never>?
 
@@ -218,6 +237,9 @@ final class LocationManager: ObservableObject {
     }
 
     init() {
+        // Initialize precision file logger + Rust idevice file logger FIRST
+        LocSPLogger.shared.setup()
+
         let savedPref = UserDefaults.standard.string(forKey: "LocSPPreferredPairingProtocol")
         self.preferredProtocol = PreferredPairingProtocol(rawValue: savedPref ?? "") ?? .auto
 
@@ -228,6 +250,12 @@ final class LocationManager: ObservableObject {
 
         Minimuxer.shared.set(MinimuxerParams(backend: .idevice))
         reloadPairingFilePresence()
+        updateNetworkTransportLabel()
+
+        if FileManager.default.fileExists(atPath: LocSPLogger.shared.latestErrorLogURL.path) {
+            lastErrorLogURL = LocSPLogger.shared.latestErrorLogURL
+        }
+
         observeMinimuxerStatus()
 
         if hasAnyPairingFile {
@@ -241,24 +269,52 @@ final class LocationManager: ObservableObject {
     }
 
     private func observeMinimuxerStatus() {
+        pathCancellable = Minimuxer.shared.network.pathPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updateNetworkTransportLabel()
+                LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
+            }
+
         statusCancellable = Minimuxer.shared.core.statusPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] result in
                 guard let self else { return }
+                self.updateNetworkTransportLabel()
                 switch result {
                 case .success:
                     let peer = self.bindingState.resolvedPeerIP() ?? "connesso"
                     self.detectedPeerIP = self.bindingState.resolvedPeerIP()
                     self.activeProtocol = Minimuxer.shared.core.pairingFileType
                     self.connectionHealth = .ready(protocolName: self.activePairingLabel, peerIP: peer)
+                    self.hasActiveError = false
+                    LocSPLogger.shared.log(.info, category: "Minimuxer", "Stato pronto: protocol=\(self.activePairingLabel), peer=\(peer), net=\(self.networkTransportLabel)")
                 case .failure(let err):
                     if self.hasAnyPairingFile {
                         self.connectionHealth = .warning(self.friendlyMinimuxerMessage(err))
+                        LocSPLogger.shared.log(.warn, category: "Minimuxer", "Stato non pronto: \(Minimuxer.shared.core.describeError(err))")
                     } else {
                         self.connectionHealth = .noPairing
                     }
                 }
             }
+    }
+
+    private func updateNetworkTransportLabel() {
+        let net = Minimuxer.shared.network
+        let hasVPN = net.isUTunAvailable || net.isIKEv2IPSecAvailable
+        if net.isWifiSatisfied {
+            networkTransportLabel = hasVPN ? "Wi-Fi + VPN" : "Wi-Fi (VPN off)"
+        } else if net.isCellularSatisfied {
+            networkTransportLabel = hasVPN ? "Dati Mobili + VPN" : "Dati Mobili (VPN off)"
+        } else if net.isWiredSatisfied {
+            networkTransportLabel = hasVPN ? "Ethernet + VPN" : "Ethernet"
+        } else if hasVPN {
+            networkTransportLabel = "VPN Locale"
+        } else {
+            networkTransportLabel = "Nessuna rete / VPN"
+        }
     }
 
     private func reloadPairingFilePresence() {
@@ -285,6 +341,68 @@ final class LocationManager: ObservableObject {
         }
     }
 
+    // MARK: - Diagnostics & Error Logging
+
+    private func makeDiagnosticSnapshot(
+        targetCoordinate: CLLocationCoordinate2D? = nil,
+        extra: [String: String] = [:]
+    ) -> LocSPDiagnosticSnapshot {
+        let diag = bindingState.diagnosticState()
+        let coordText = (targetCoordinate ?? currentSimulatedCoordinate).map {
+            String(format: "%.6f, %.6f", $0.latitude, $0.longitude)
+        }
+        return LocSPDiagnosticSnapshot(
+            preferredProtocol: preferredProtocol.rawValue,
+            activeProtocol: activeProtocol.rawValue,
+            activeServicePort: Minimuxer.shared.gateway.servicePort,
+            hasRemotePairing: hasRemotePairingFile,
+            hasLockdownPairing: hasLockdownPairingFile,
+            connectionMode: connectionMode.rawValue,
+            overridePeerIp: overridePeerIp,
+            remoteServerIp: remoteServerIp,
+            detectedPeerIp: detectedPeerIP ?? bindingState.resolvedPeerIP(),
+            tunnelIfaceIp: diag.tunnelIfaceIp,
+            tunnelPeerIp: diag.tunnelPeerIp,
+            tunnelPeerReachable: diag.tunnelPeerReachable,
+            overridePeerReachable: diag.overridePeerReachable,
+            remoteReachable: diag.remoteReachable,
+            isDDIMounted: isDDIMounted,
+            isSimulating: isSimulating,
+            isWalkingRoute: isWalkingRoute,
+            targetCoordinate: coordText,
+            extraContext: extra
+        )
+    }
+
+    @discardableResult
+    func logErrorReport(
+        context: String,
+        error: Error,
+        targetCoordinate: CLLocationCoordinate2D? = nil,
+        extra: [String: String] = [:]
+    ) -> URL {
+        let snapshot = makeDiagnosticSnapshot(targetCoordinate: targetCoordinate, extra: extra)
+        let reportURL = LocSPLogger.shared.recordError(context: context, error: error, snapshot: snapshot)
+        self.lastErrorLogURL = reportURL
+        self.lastErrorDate = Date()
+        self.hasActiveError = true
+        return reportURL
+    }
+
+    @discardableResult
+    func exportDiagnosticLog(reason: String = "Richiesta manuale utente") -> URL {
+        updateNetworkTransportLabel()
+        let snapshot = makeDiagnosticSnapshot(extra: ["Trigger": reason])
+        return LocSPLogger.shared.exportDiagnosticSnapshot(reason: reason, snapshot: snapshot)
+    }
+
+    func clearLogs() {
+        LocSPLogger.shared.clearAllLogs()
+        lastErrorLogURL = nil
+        lastErrorDate = nil
+        hasActiveError = false
+    }
+
     // MARK: - SideStore Pairing Import & Management
 
     func savePairingFile(from sourceURL: URL) {
@@ -292,6 +410,8 @@ final class LocationManager: ObservableObject {
         defer {
             if accessing { sourceURL.stopAccessingSecurityScopedResource() }
         }
+
+        LocSPLogger.shared.log(.info, category: "Pairing", "Importazione file di pairing: \(sourceURL.lastPathComponent)")
 
         do {
             let rawData = try Data(contentsOf: sourceURL)
@@ -319,7 +439,6 @@ final class LocationManager: ObservableObject {
             }
 
             guard savedRemote || savedLockdown else {
-                // Trigger PairingFileParser once without preference to get its exact diagnostic message
                 do {
                     _ = try PairingFileParser.parse(content: xmlContent, preferred: nil)
                 } catch {
@@ -331,6 +450,7 @@ final class LocationManager: ObservableObject {
             reloadPairingFilePresence()
             minimuxerStarted = false
             isDDIMounted = false
+            hasActiveError = false
 
             if savedRemote && savedLockdown {
                 statusMessage = "Pairing completo importato (RemotePairing + Lockdown, stile SideStore)."
@@ -339,18 +459,25 @@ final class LocationManager: ObservableObject {
             } else {
                 statusMessage = "Pairing Lockdown (.mobiledevicepairing) importato correttamente."
             }
+            LocSPLogger.shared.log(.info, category: "Pairing", "Importazione riuscita: remote=\(savedRemote), lockdown=\(savedLockdown)")
 
             Task {
                 await self.restartMinimuxerAndRefresh()
             }
         } catch {
-            statusMessage = "Importazione pairing fallita: \(error.localizedDescription)"
+            let logURL = logErrorReport(
+                context: "savePairingFile",
+                error: error,
+                extra: ["FileName": sourceURL.lastPathComponent]
+            )
+            statusMessage = "Importazione pairing fallita: \(error.localizedDescription) (Log: \(logURL.lastPathComponent))"
         }
     }
 
     func setPreferredProtocol(_ newProtocol: PreferredPairingProtocol) {
         preferredProtocol = newProtocol
         UserDefaults.standard.set(newProtocol.rawValue, forKey: "LocSPPreferredPairingProtocol")
+        LocSPLogger.shared.log(.info, category: "Pairing", "Protocollo preferito cambiato in: \(newProtocol.rawValue)")
         minimuxerStarted = false
         Task {
             await self.restartMinimuxerAndRefresh()
@@ -368,6 +495,7 @@ final class LocationManager: ObservableObject {
         reloadPairingFilePresence()
         minimuxerStarted = false
         isDDIMounted = false
+        LocSPLogger.shared.log(.info, category: "Pairing", "File di pairing rimossi (scope=\(protocolType?.rawValue ?? "all"))")
 
         Task {
             try? await Minimuxer.shared.core.stop()
@@ -387,6 +515,11 @@ final class LocationManager: ObservableObject {
         self.overridePeerIp = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
         self.remoteServerIp = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
         bindingState.updateConfig(mode: mode, overridePeerIp: self.overridePeerIp, remoteServerIp: self.remoteServerIp)
+        LocSPLogger.shared.log(
+            .info,
+            category: "Connection",
+            "Impostazioni salvate: mode=\(mode.rawValue), override=\(self.overridePeerIp), remote=\(self.remoteServerIp)"
+        )
 
         Task {
             await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
@@ -401,12 +534,14 @@ final class LocationManager: ObservableObject {
         isWirelessPairingActive = true
         wirelessPairingPin = nil
         wirelessPairingStatus = "Avvio servizio Bonjour per pairing wireless (stile SideStore)..."
+        LocSPLogger.shared.log(.info, category: "WirelessPair", "Avvio wireless pairing Bonjour...")
 
         let wp = Minimuxer.shared.wirelessPair
         wp.onReadyToPair = { [weak self] serviceID, port in
             Task { @MainActor in
                 guard let self else { return }
                 self.wirelessPairingStatus = "In ascolto su porta \(port) (\(serviceID)). Avvia l'abbinamento dalle impostazioni di sistema."
+                LocSPLogger.shared.log(.info, category: "WirelessPair", "Pronto su porta \(port) (serviceID=\(serviceID))")
             }
         }
         wp.onPinReceived = { [weak self] pin in
@@ -414,6 +549,7 @@ final class LocationManager: ObservableObject {
                 guard let self else { return }
                 self.wirelessPairingPin = pin
                 self.wirelessPairingStatus = "Inserisci il PIN mostrato qui sotto per completare il pairing."
+                LocSPLogger.shared.log(.info, category: "WirelessPair", "PIN ricevuto dal dispositivo")
             }
         }
 
@@ -432,13 +568,16 @@ final class LocationManager: ObservableObject {
                     self.wirelessPairingStatus = "Pairing wireless completato con \(record.name)!"
                     self.reloadPairingFilePresence()
                     self.minimuxerStarted = false
+                    self.hasActiveError = false
                     self.statusMessage = "RemotePairing salvato tramite Pairing Wireless."
+                    LocSPLogger.shared.log(.info, category: "WirelessPair", "Completato con \(record.name) (\(record.model))")
                     Task {
                         await self.restartMinimuxerAndRefresh()
                     }
                 case .failure(let error):
                     self.wirelessPairingPin = nil
-                    self.wirelessPairingStatus = "Pairing wireless interrotto: \(error.localizedDescription)"
+                    let logURL = self.logErrorReport(context: "wirelessPairing", error: error)
+                    self.wirelessPairingStatus = "Pairing wireless fallito: \(error.localizedDescription) (Log: \(logURL.lastPathComponent))"
                 }
             }
         }
@@ -449,6 +588,7 @@ final class LocationManager: ObservableObject {
         isWirelessPairingActive = false
         wirelessPairingPin = nil
         wirelessPairingStatus = "Pairing wireless annullato."
+        LocSPLogger.shared.log(.info, category: "WirelessPair", "Annullato dall'utente")
     }
 
     // MARK: - Minimuxer Lifecycle & Readiness
@@ -462,6 +602,8 @@ final class LocationManager: ObservableObject {
     }
 
     private func ensureMinimuxerReady() async throws {
+        updateNetworkTransportLabel()
+
         guard let selected = resolveSelectedPairingFile() else {
             throw LocSPError.invalidPairingFile("Nessun file di pairing disponibile per il protocollo selezionato (\(preferredProtocol.displayName)).")
         }
@@ -470,6 +612,12 @@ final class LocationManager: ObservableObject {
               !pairingContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LocSPError.invalidPairingFile("Il file di pairing salvato è vuoto o illeggibile.")
         }
+
+        LocSPLogger.shared.log(
+            .info,
+            category: "Minimuxer",
+            "ensureMinimuxerReady(protocol=\(selected.protocolType.rawValue), net=\(Minimuxer.shared.network.networkSummary))"
+        )
 
         await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
 
@@ -487,6 +635,7 @@ final class LocationManager: ObservableObject {
                 minimuxerStarted = true
                 startedPairingProtocol = selected.protocolType
                 activeProtocol = Minimuxer.shared.core.pairingFileType
+                LocSPLogger.shared.log(.info, category: "Minimuxer", "Minimuxer avviato con protocollo .\(activeProtocol.rawValue) porta \(Minimuxer.shared.gateway.servicePort)")
             } catch let mmError as MinimuxerError {
                 throw LocSPError.minimuxerFailed(friendlyMinimuxerMessage(mmError))
             } catch {
@@ -494,34 +643,41 @@ final class LocationManager: ObservableObject {
             }
         }
 
-        // Give NetworkObserverService / LocalDevVPN a short window to publish the route after start().
-        // withNetworkCheck: false allows GPS spoofing on both Wi-Fi and Cellular + LocalDevVPN.
+        // Wait briefly for LocalDevVPN / StosVPN (on Wi-Fi or Cellular) to expose routes and answer TCP probes.
+        var lastErrorObj: Error = LocSPError.minimuxerFailed("Minimuxer non risulta pronto.")
         var lastFailure = "Minimuxer non risulta pronto."
         for attempt in 0..<8 {
             await Minimuxer.shared.network.refreshEndpoint()
+            updateNetworkTransportLabel()
+
             switch await Minimuxer.shared.core.isReady(withNetworkCheck: false, withDDIMountCheck: false) {
             case .success(true):
                 let peer = bindingState.resolvedPeerIP() ?? "connesso"
                 detectedPeerIP = bindingState.resolvedPeerIP()
                 activeProtocol = Minimuxer.shared.core.pairingFileType
                 connectionHealth = .ready(protocolName: activePairingLabel, peerIP: peer)
+                hasActiveError = false
+                LocSPLogger.shared.log(.info, category: "Minimuxer", "Pronto al tentativo \(attempt + 1): peer=\(peer), protocol=\(activePairingLabel), net=\(networkTransportLabel)")
                 return
             case .success(false):
                 lastFailure = "Minimuxer non risulta pronto."
+                lastErrorObj = LocSPError.minimuxerFailed(lastFailure)
             case .failure(let error):
                 lastFailure = friendlyMinimuxerMessage(error)
+                lastErrorObj = error
             }
 
             if attempt < 7 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }
 
         connectionHealth = .warning(lastFailure)
-        throw LocSPError.minimuxerFailed(lastFailure)
+        throw lastErrorObj
     }
 
     func refreshConnectionStatus() async {
+        updateNetworkTransportLabel()
         guard hasAnyPairingFile else {
             connectionHealth = .noPairing
             detectedPeerIP = nil
@@ -534,16 +690,18 @@ final class LocationManager: ObservableObject {
             try await ensureMinimuxerReady()
             let mounted = (try? await Minimuxer.shared.core.isDDIMounted()) ?? false
             isDDIMounted = mounted
+            hasActiveError = false
             if !isSimulating && !isWalkingRoute {
                 let peer = detectedPeerIP ?? "VPN"
                 statusMessage = mounted
-                    ? "Pronto (\(activePairingLabel) su \(peer) • DDI montato)"
-                    : "Pronto (\(activePairingLabel) su \(peer) • DDI verrà montato automaticamente)"
+                    ? "Pronto (\(activePairingLabel) • \(peer) • \(networkTransportLabel) • DDI montato)"
+                    : "Pronto (\(activePairingLabel) • \(peer) • \(networkTransportLabel) • DDI auto)"
             }
         } catch {
             isDDIMounted = false
+            let logURL = logErrorReport(context: "refreshConnectionStatus", error: error)
             if !isSimulating && !isWalkingRoute {
-                statusMessage = error.localizedDescription
+                statusMessage = "\(presentableError(error)) • Log salvato: \(logURL.lastPathComponent)"
             }
         }
     }
@@ -552,6 +710,7 @@ final class LocationManager: ObservableObject {
         guard hasAnyPairingFile, !isMountingDDI else { return }
         isMountingDDI = true
         statusMessage = "Download e montaggio Developer Disk Image (DDI)..."
+        LocSPLogger.shared.log(.info, category: "DDI", "Avvio montaggio manuale DDI...")
 
         Task {
             defer { self.isMountingDDI = false }
@@ -559,11 +718,12 @@ final class LocationManager: ObservableObject {
                 try await ensureMinimuxerReady()
                 _ = try await Minimuxer.shared.core.mountDDI(docsPath: documentsURL.path)
                 self.isDDIMounted = true
+                self.hasActiveError = false
                 self.statusMessage = "Developer Disk Image montato correttamente."
-            } catch let mmError as MinimuxerError {
-                self.statusMessage = "Errore montaggio DDI: \(friendlyMinimuxerMessage(mmError))"
+                LocSPLogger.shared.log(.info, category: "DDI", "Montaggio manuale DDI completato")
             } catch {
-                self.statusMessage = "Errore montaggio DDI: \(error.localizedDescription)"
+                let logURL = logErrorReport(context: "mountDDIManually", error: error)
+                self.statusMessage = "Errore montaggio DDI: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
             }
         }
     }
@@ -578,6 +738,9 @@ final class LocationManager: ObservableObject {
         statusMessage = isDDIMounted
             ? "Invio posizione GPS..."
             : "Connessione Minimuxer, montaggio DDI e avvio GPS..."
+        LocSPLogger.shared.log(.info, category: "GPS", String(format: "startSimulation(%.6f, %.6f)", lat, lon))
+
+        let targetCoord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
 
         singlePointTask = Task {
             defer { self.isBusy = false }
@@ -587,16 +750,21 @@ final class LocationManager: ObservableObject {
                 try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
                 self.isDDIMounted = true
                 self.isSimulating = true
-                self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
+                self.hasActiveError = false
+                self.currentSimulatedCoordinate = targetCoord
+                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f (%@)", lat, lon, self.networkTransportLabel)
+                LocSPLogger.shared.log(.info, category: "GPS", String(format: "Posizione impostata con successo: %.6f, %.6f", lat, lon))
             } catch is CancellationError {
                 return
-            } catch let mmError as MinimuxerError {
-                self.isSimulating = false
-                self.statusMessage = "Errore GPS: \(friendlyMinimuxerMessage(mmError))"
             } catch {
                 self.isSimulating = false
-                self.statusMessage = error.localizedDescription
+                let logURL = logErrorReport(
+                    context: "startSimulation",
+                    error: error,
+                    targetCoordinate: targetCoord,
+                    extra: ["Action": "setSimulatedLocation"]
+                )
+                self.statusMessage = "Errore GPS: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
             }
         }
     }
@@ -606,6 +774,9 @@ final class LocationManager: ObservableObject {
         stopRouteWalk()
         singlePointTask?.cancel()
         isBusy = true
+        LocSPLogger.shared.log(.info, category: "GPS", String(format: "updateLocation(%.6f, %.6f)", lat, lon))
+
+        let targetCoord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
 
         singlePointTask = Task {
             defer { self.isBusy = false }
@@ -615,16 +786,20 @@ final class LocationManager: ObservableObject {
                 try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
                 self.isDDIMounted = true
                 self.isSimulating = true
-                self.currentSimulatedCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f", lat, lon)
+                self.hasActiveError = false
+                self.currentSimulatedCoordinate = targetCoord
+                self.statusMessage = String(format: "GPS attivo: %.5f, %.5f (%@)", lat, lon, self.networkTransportLabel)
             } catch is CancellationError {
                 return
-            } catch let mmError as MinimuxerError {
-                self.isSimulating = false
-                self.statusMessage = "Errore GPS: \(friendlyMinimuxerMessage(mmError))"
             } catch {
                 self.isSimulating = false
-                self.statusMessage = error.localizedDescription
+                let logURL = logErrorReport(
+                    context: "updateLocation",
+                    error: error,
+                    targetCoordinate: targetCoord,
+                    extra: ["Action": "updateSimulatedLocation"]
+                )
+                self.statusMessage = "Errore GPS: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
             }
         }
     }
@@ -644,6 +819,11 @@ final class LocationManager: ObservableObject {
             stepMeters: max(1.0, speedMetersPerSecond * updateIntervalSeconds)
         )
         let totalDistance = Self.totalDistance(of: interpolated)
+        LocSPLogger.shared.log(
+            .info,
+            category: "Route",
+            String(format: "Avvio percorso: waypoints=%d, distanza=%.1fm, speed=%.2fm/s", interpolated.count, totalDistance, speedMetersPerSecond)
+        )
 
         walkTask = Task {
             do {
@@ -654,13 +834,20 @@ final class LocationManager: ObservableObject {
                 return
             } catch {
                 self.isBusy = false
-                self.statusMessage = error.localizedDescription
+                let logURL = logErrorReport(
+                    context: "startRouteWalk.prepare",
+                    error: error,
+                    targetCoordinate: interpolated.first,
+                    extra: ["Waypoints": "\(interpolated.count)"]
+                )
+                self.statusMessage = "\(presentableError(error)) • Log: \(logURL.lastPathComponent)"
                 return
             }
 
             self.isBusy = false
             self.isSimulating = true
             self.isWalkingRoute = true
+            self.hasActiveError = false
             self.routeProgress = 0
             self.remainingDistanceMeters = totalDistance
 
@@ -680,11 +867,17 @@ final class LocationManager: ObservableObject {
                     self.remainingDistanceMeters = max(0, totalDistance - coveredDistance)
                     self.routeProgress = totalDistance > 0 ? min(1.0, coveredDistance / totalDistance) : 1.0
                     self.statusMessage = String(format: "In movimento: %.5f, %.5f", coord.latitude, coord.longitude)
-                } catch let mmError as MinimuxerError {
-                    self.statusMessage = "Percorso interrotto: \(friendlyMinimuxerMessage(mmError))"
-                    break
                 } catch {
-                    self.statusMessage = "Percorso interrotto: \(error.localizedDescription)"
+                    let logURL = logErrorReport(
+                        context: "startRouteWalk.step",
+                        error: error,
+                        targetCoordinate: coord,
+                        extra: [
+                            "StepIndex": "\(index)/\(interpolated.count)",
+                            "SpeedMps": String(format: "%.2f", speedMetersPerSecond)
+                        ]
+                    )
+                    self.statusMessage = "Percorso interrotto: \(presentableError(error)) • Log: \(logURL.lastPathComponent)"
                     break
                 }
 
@@ -706,6 +899,7 @@ final class LocationManager: ObservableObject {
             if !Task.isCancelled && self.routeProgress >= 0.99 {
                 self.remainingDistanceMeters = 0
                 self.statusMessage = "Percorso completato (posizione mantenuta a destinazione)."
+                LocSPLogger.shared.log(.info, category: "Route", "Percorso completato")
             }
         }
     }
@@ -722,6 +916,7 @@ final class LocationManager: ObservableObject {
         singlePointTask = nil
         isBusy = true
         statusMessage = "Ripristino posizione GPS reale..."
+        LocSPLogger.shared.log(.info, category: "GPS", "Richiesta stopSimulation / ripristino GPS reale")
 
         Task {
             defer { self.isBusy = false }
@@ -731,38 +926,49 @@ final class LocationManager: ObservableObject {
                     try await Minimuxer.shared.core.clearSimulatedLocation()
                 }
                 self.isSimulating = false
+                self.hasActiveError = false
                 self.currentSimulatedCoordinate = nil
                 self.routeProgress = 0
                 self.remainingDistanceMeters = 0
                 self.statusMessage = "Simulazione GPS fermata. Posizione reale ripristinata."
-            } catch let mmError as MinimuxerError {
-                self.isSimulating = false
-                self.currentSimulatedCoordinate = nil
-                self.statusMessage = "Simulazione interrotta (avviso reset: \(friendlyMinimuxerMessage(mmError)))"
+                LocSPLogger.shared.log(.info, category: "GPS", "GPS reale ripristinato")
             } catch {
                 self.isSimulating = false
                 self.currentSimulatedCoordinate = nil
-                self.statusMessage = "Simulazione interrotta: \(error.localizedDescription)"
+                let logURL = logErrorReport(context: "stopSimulation", error: error)
+                self.statusMessage = "Simulazione interrotta (avviso reset: \(presentableError(error))) • Log: \(logURL.lastPathComponent)"
             }
         }
     }
 
     // MARK: - Helpers
 
+    private func presentableError(_ error: Error) -> String {
+        if let mmError = error as? MinimuxerError {
+            return friendlyMinimuxerMessage(mmError)
+        }
+        return error.localizedDescription
+    }
+
     private func friendlyMinimuxerMessage(_ error: MinimuxerError) -> String {
+        let onCellular = Minimuxer.shared.network.isCellularSatisfied && !Minimuxer.shared.network.isWifiSatisfied
+        let cellularHint = onCellular
+            ? " (Su dati mobili verifica che LocalDevVPN/StosVPN sia attiva; se serve imposta Override Peer IP = 10.7.0.1 nelle impostazioni)."
+            : ""
+
         switch error {
         case .noVPN:
-            return "LocalDevVPN / StosVPN non è attiva. Attiva la VPN locale e riprova."
+            return "LocalDevVPN / StosVPN non è attiva. Attiva la VPN locale e riprova.\(cellularHint)"
         case .invalidVPN(let reason):
-            return "Tunnel VPN non raggiungibile (\(reason)). Riavvia LocalDevVPN."
+            return "Tunnel VPN non raggiungibile (\(reason)). Riavvia LocalDevVPN.\(cellularHint)"
         case .noDevice(let reason):
-            return "Dispositivo non raggiungibile sul tunnel locale (\(reason)). Verifica LocalDevVPN."
+            return "Dispositivo non raggiungibile sul tunnel locale (\(reason)).\(cellularHint)"
         case .invalidPairing(let proto, let reason):
             return "File di pairing \(proto) non accettato dal dispositivo (\(reason)). Rigeneralo come in SideStore."
         case .mount(_, let reason):
-            return "Impossibile montare il Developer Disk Image (\(reason)). Verifica la connessione internet e la Modalità Sviluppatore."
+            return "Impossibile montare il Developer Disk Image (\(reason)). Verifica connessione (Wi-Fi o Dati Mobili) e Modalità Sviluppatore."
         case .downloadImage(let reason):
-            return "Download Developer Disk Image fallito (\(reason)). Serve connessione internet al primo avvio."
+            return "Download Developer Disk Image fallito (\(reason)). Verifica la connessione internet (Wi-Fi o Dati Mobili)."
         case .locationSimulation(let reason):
             return "\(reason)"
         default:
