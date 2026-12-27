@@ -25,7 +25,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Dependencies/Minimuxer/DeviceGateway/IDevice.xcframework
-          key: idevice-xcframework-3e55c84-locsim-ios-arm64-v1
+          key: idevice-xcframework-3e55c84-locsim-ios-arm64-v2
 
       - name: Install Rust toolchain (on IDevice cache miss)
         if: steps.cache-idevice.outputs.cache-hit != 'true'
@@ -42,18 +42,29 @@ jobs:
           rm -rf /tmp/idevice-src
           git clone --depth 1 --branch v0.1.68-ss-3e55c84 --recurse-submodules --shallow-submodules https://github.com/SideStore/idevice.git /tmp/idevice-src
           cd /tmp/idevice-src/ffi
+
+          # Disable LTO and LLVM bitcode embedding so Xcode 16.4 (Apple LLVM 17) links cleanly
+          # against modern Rust (LLVM 23) without bitcode attribute mismatches, and builds faster.
           BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
             IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            CARGO_PROFILE_RELEASE_LTO=false \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            RUSTFLAGS="-C embed-bitcode=no" \
             cargo build --release --target aarch64-apple-ios --features "obfuscate location_simulation"
 
           cd /tmp/idevice-src
           LIB_PATH="target/aarch64-apple-ios/release/libidevice_ffi.a"
           cp ffi/idevice.h swift/include/idevice.h
 
+          # Strip any residual LLVM bitcode sections from prebuilt stdlib objects if present
+          xcrun bitcode_strip "$LIB_PATH" -r -o "${LIB_PATH}.stripped" 2>/dev/null && mv "${LIB_PATH}.stripped" "$LIB_PATH" || true
+
           echo "Verifying location_simulation FFI symbols in $LIB_PATH..."
+          nm -gU "$LIB_PATH" > /tmp/idevice_syms.txt 2>/tmp/nm_err.txt || true
           for sym in _location_simulation_new _location_simulation_set _location_simulation_clear _location_simulation_free _lockdown_location_simulation_connect _remote_server_connect_rsd _tunnel_create_rppairing_with_options _idevice_init_logger; do
-            if ! nm -gU "$LIB_PATH" | grep -q " ${sym}$"; then
+            if ! grep -Eq " ${sym}$" /tmp/idevice_syms.txt; then
               echo "ERRORE: simbolo FFI mancante: $sym"
+              head -n 30 /tmp/nm_err.txt || true
               exit 1
             fi
           done
