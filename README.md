@@ -44,11 +44,9 @@ Dopo il pairing iniziale, LocSP funziona interamente **on-device senza computer*
 ### Passaggio A — Ottenere il file `.ipa` di LocSP
 
 1. Apri la repository su GitHub e vai nella scheda **Actions**.
-2. Seleziona l'ultima esecuzione completata del workflow **`Build LocSP IPA (Native Minimuxer + Built-In Tunnel + SideStore Pairing)`** (oppure avvialo manualmente con **Run workflow**).
-3. Scarica l'artifact adatto al tuo metodo di firma:
-   - **`LocSP-IPA` (`LocSP-unsigned.ipa`)**: versione completa con l'estensione **`LocSPTunnel.appex`** integrata. Consigliata se firmi con **Account Apple Developer a pagamento**, certificato Enterprise/di firma o **TrollStore** (permette di usare il **Tunnel Integrato LocSP** senza alcuna app VPN esterna).
-   - **`LocSP-IPA-FreeAppleID` (`LocSP-FreeAppleID-unsigned.ipa`)**: versione senza estensione `LocSPTunnel.appex`. Consigliata se firmi con **Apple ID gratuito su SideStore** (Apple non consente l'entitlement `packet-tunnel-provider` agli account gratuiti). Si imposta automaticamente su **WireGuard + EMProxy** al primo avvio.
-4. Trasferisci il file `.ipa` scelto sul tuo iPhone (tramite AirDrop, iCloud Drive o l'app **File**).
+2. Seleziona l'ultima esecuzione completata del workflow **`Build LocSP IPA (Native Minimuxer + SideStore Pairing)`** (oppure avvialo manualmente con **Run workflow**).
+3. Scarica l'artifact **`LocSP-IPA`** ed estrai il file **`LocSP-unsigned.ipa`**.
+4. Trasferisci `LocSP-unsigned.ipa` sul tuo iPhone (tramite AirDrop, iCloud Drive o l'app **File**).
 
 ### Passaggio B — Preparare SideStore con iLoader (se non già installato)
 
@@ -110,7 +108,7 @@ Se hai già **LocalDevVPN** o **StosVPN** installata sul dispositivo:
 
 ---
 
-## 3. Processo di Pairing (Metodo SideStore)
+## 3. Processo di Pairing 
 
 LocSP utilizza esattamente gli stessi file di pairing di SideStore (`PairingFile_RemoteRP.plist` per RemotePairing e `PairingFile_Lockdown.plist` per Lockdown).
 
@@ -195,7 +193,7 @@ Su iOS recente, quando il Wi-Fi è spento e i Dati Mobili sono attivi, il daemon
 - **Pulsante ↻**: forza un nuovo controllo di connessione e stato DDI.
 - **Guida rapida 4G/5G**: compare automaticamente quando sei su soli Dati Mobili e non ancora connesso.
 
-#### 2. File di Pairing (Metodo SideStore)
+#### 2. File di Pairing 
 - **Stato RemotePairing / Lockdown**: mostra quali file di pairing sono presenti nei documenti dell'app.
 - **Importa File di Pairing SideStore**: apre il selettore File di iOS per importare `.plist`, `.rppairing` o `.mobiledevicepairing`.
 - **Protocollo Attivo**:
