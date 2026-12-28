@@ -235,6 +235,23 @@ struct ContentView: View {
 
                 Spacer()
 
+                if locationManager.tunnelMode == .builtInVPN && locationManager.builtInVPN.isTunnelExtensionEmbedded {
+                    Button {
+                        locationManager.toggleBuiltInTunnel()
+                    } label: {
+                        Label(
+                            locationManager.builtInVPN.status.isConnected ? "VPN On" : "VPN",
+                            systemImage: locationManager.builtInVPN.status.isConnected ? "lock.shield.fill" : "lock.shield"
+                        )
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(locationManager.builtInVPN.status.isConnected ? .green : .blue)
+                    .controlSize(.small)
+                    .disabled(locationManager.builtInVPN.status.isBusy)
+                }
+
                 Button {
                     showingPairingSettings = true
                 } label: {
@@ -424,12 +441,25 @@ struct ContentView: View {
     }
 
     private var pairingSummarySubtitle: String {
-        if let peer = locationManager.detectedPeerIP {
+        if let peer = locationManager.detectedPeerIP, locationManager.connectionHealth.isReady {
             let ddiText = locationManager.isDDIMounted ? "DDI attivo" : "DDI auto"
             return "\(locationManager.networkTransportLabel) • \(peer):\(locationManager.activeServicePort) • \(ddiText)"
         }
         if locationManager.hasAnyPairingFile {
-            return "\(locationManager.networkTransportLabel) • Attiva LocalDevVPN / StosVPN"
+            switch locationManager.tunnelMode {
+            case .builtInVPN:
+                if !locationManager.builtInVPN.isTunnelExtensionEmbedded {
+                    return "Tunnel integrato assente • Usa WireGuard + EMProxy"
+                }
+                return "\(locationManager.networkTransportLabel) • \(locationManager.builtInVPN.status.displayTitle)"
+            case .wireGuardEMProxy:
+                let empState = locationManager.isEMProxyRunning ? "EMProxy OK" : "EMProxy avvio"
+                return "\(locationManager.networkTransportLabel) • \(empState)"
+            case .externalLocalVPN:
+                return "\(locationManager.networkTransportLabel) • Attiva VPN esterna"
+            case .remoteServer:
+                return "\(locationManager.networkTransportLabel) • Server \(locationManager.remoteServerIp)"
+            }
         }
         return "Importa .mobiledevicepairing / .rppairing o usa Wireless"
     }

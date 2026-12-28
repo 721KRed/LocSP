@@ -359,8 +359,16 @@ actor DeviceConnectionManager {
         for route in tunnel.destinationRoutes {
             addCandidate(route.gatewayIPv4, mask: "255.255.255.255")
         }
-        // Priority 2: Target Destination IP from route table (preserves route destination subnet mask)
-        for route in tunnel.destinationRoutes {
+        // Priority 2a: Specific host (/32) routes from route table (e.g. WireGuard AllowedIPs = 10.7.0.1/32,
+        // or LocalDevVPN/LocSPTunnel explicit peer route) before broader subnet routes like 10.7.0.0/24.
+        for route in tunnel.destinationRoutes where route.destinationIPv4Mask == "255.255.255.255" {
+            addCandidate(route.destinationIPv4, mask: route.destinationIPv4Mask)
+        }
+        // Priority 2b: Non-/32 destination routes (skipping .0 network base addresses on /24 subnets)
+        for route in tunnel.destinationRoutes where route.destinationIPv4Mask != "255.255.255.255" {
+            if let dst = route.destinationIPv4, dst.hasSuffix(".0") && route.destinationIPv4Mask == "255.255.255.0" {
+                continue
+            }
             addCandidate(route.destinationIPv4, mask: route.destinationIPv4Mask)
         }
         // Priority 3: Point-to-point link layer destination

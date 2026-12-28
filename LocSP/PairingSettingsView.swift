@@ -8,10 +8,14 @@ struct PairingSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingFileImporter = false
-    @State private var draftMode: DeviceConnectionMode = .localVPN
+    @State private var draftTunnelMode: LocSPTunnelMode = .builtInVPN
     @State private var draftOverrideIP = ""
     @State private var draftRemoteIP = "10.7.0.2"
     @State private var draftRemotePairingPort = ""
+    @State private var draftBuiltInDeviceIP = "10.7.0.0"
+    @State private var draftBuiltInFakeIP = "10.7.0.1"
+    @State private var draftBuiltInMask = "255.255.255.0"
+    @State private var showBuiltInAdvancedIPs = false
     @State private var showDeleteConfirm = false
     @State private var showClearLogsConfirm = false
     @State private var selectedLogItem: IdentifiableLogURL?
@@ -23,14 +27,14 @@ struct PairingSettingsView: View {
         NavigationStack {
             Form {
                 statusSection
+                connectionSection
                 pairingFilesSection
                 wirelessPairingSection
-                connectionSection
                 ddiSection
                 logsSection
                 guideSection
             }
-            .navigationTitle("Pairing SideStore")
+            .navigationTitle("Pairing & Tunnel")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -39,12 +43,15 @@ struct PairingSettingsView: View {
                 }
             }
             .onAppear {
-                draftMode = locationManager.connectionMode
+                draftTunnelMode = locationManager.tunnelMode
                 draftOverrideIP = locationManager.overridePeerIp
                 draftRemoteIP = locationManager.remoteServerIp
                 draftRemotePairingPort = locationManager.customRemotePairingPort > 0
                     ? String(locationManager.customRemotePairingPort)
                     : ""
+                draftBuiltInDeviceIP = locationManager.builtInVPN.tunnelDeviceIP
+                draftBuiltInFakeIP = locationManager.builtInVPN.tunnelFakeIP
+                draftBuiltInMask = locationManager.builtInVPN.tunnelSubnetMask
                 locationManager.refreshDDICacheStatus()
                 wireGuardConfigURL = locationManager.exportWireGuardConfigFile()
                 reloadLogFiles()
@@ -105,7 +112,7 @@ struct PairingSettingsView: View {
                 Spacer()
                 Button {
                     Task {
-                        await locationManager.refreshConnectionStatus()
+                        await locationManager.refreshConnectionStatus(autoStartTunnel: locationManager.tunnelMode == .builtInVPN)
                         reloadLogFiles()
                     }
                 } label: {
@@ -131,7 +138,7 @@ struct PairingSettingsView: View {
                         .font(.caption)
                         .fontWeight(.semibold)
                         .foregroundColor(.orange)
-                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. Con LocalDevVPN attivo e Wi-Fi spento, attiva Modalità Aereo per 3 secondi restando su LocSP finché diventa verde.\n3. Disattiva Modalità Aereo: ora LocSP mantiene vivo il tunnel RSD su 4G/5G e monta automaticamente il DDI non appena torna la rete mobile.")
+                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. Con il tunnel (\(locationManager.tunnelMode.shortName)) attivo e Wi-Fi spento, attiva Modalità Aereo per 3 secondi restando su LocSP finché diventa verde.\n3. Disattiva Modalità Aereo: LocSP mantiene vivo il tunnel RSD su 4G/5G e monta automaticamente il DDI non appena torna la rete mobile.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -242,13 +249,27 @@ struct PairingSettingsView: View {
 
     private var connectionSection: some View {
         Section {
-            Picker("Modalità", selection: $draftMode) {
-                Text("LocalDevVPN / StosVPN").tag(DeviceConnectionMode.localVPN)
-                Text("Server Remoto").tag(DeviceConnectionMode.remoteServer)
+            Picker("Modalità Tunnel", selection: $draftTunnelMode) {
+                ForEach(LocSPTunnelMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
             }
-            .pickerStyle(.segmented)
+            .onChange(of: draftTunnelMode) { _, newMode in
+                guard newMode != locationManager.tunnelMode else { return }
+                let parsedPort = UInt16(draftRemotePairingPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                locationManager.saveConnectionSettings(
+                    tunnelMode: newMode,
+                    overridePeerIp: draftOverrideIP,
+                    remoteServerIp: draftRemoteIP,
+                    customRemotePairingPort: parsedPort
+                )
+            }
 
-            if draftMode == .localVPN {
+            if draftTunnelMode == .builtInVPN {
+                builtInTunnelControls
+            } else if draftTunnelMode == .wireGuardEMProxy {
+                wireGuardEMProxyControls
+            } else if draftTunnelMode == .externalLocalVPN {
                 TextField("Override Peer IP (opzionale, vuoto = auto)", text: $draftOverrideIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
@@ -257,7 +278,7 @@ struct PairingSettingsView: View {
                         draftOverrideIP = ""
                         let parsedPort = UInt16(draftRemotePairingPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                         locationManager.saveConnectionSettings(
-                            mode: draftMode,
+                            tunnelMode: draftTunnelMode,
                             overridePeerIp: "",
                             remoteServerIp: draftRemoteIP,
                             customRemotePairingPort: parsedPort
@@ -280,7 +301,7 @@ struct PairingSettingsView: View {
             Button {
                 let parsedPort = UInt16(draftRemotePairingPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 locationManager.saveConnectionSettings(
-                    mode: draftMode,
+                    tunnelMode: draftTunnelMode,
                     overridePeerIp: draftOverrideIP,
                     remoteServerIp: draftRemoteIP,
                     customRemotePairingPort: parsedPort
@@ -309,7 +330,7 @@ struct PairingSettingsView: View {
                     Button {
                         draftRemotePairingPort = String(svc.port)
                         locationManager.saveConnectionSettings(
-                            mode: draftMode,
+                            tunnelMode: draftTunnelMode,
                             overridePeerIp: draftOverrideIP,
                             remoteServerIp: draftRemoteIP,
                             customRemotePairingPort: svc.port
@@ -342,28 +363,169 @@ struct PairingSettingsView: View {
                     }
                 }
             }
-
-            Toggle(isOn: Binding(
-                get: { locationManager.isEMProxyEnabled },
-                set: { locationManager.setEMProxyEnabled($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("EMProxy Server (WireGuard)")
-                    Text(locationManager.isEMProxyRunning ? "Attivo su 127.0.0.1:51820" : "Alternativa SideStore a LocalDevVPN")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            if let wgURL = wireGuardConfigURL {
-                ShareLink(item: wgURL) {
-                    Label("Esporta Config WireGuard (LocSP_WireGuard.conf)", systemImage: "square.and.arrow.up")
-                }
-            }
         } header: {
             Text("Tunnel VPN / Dati Mobili / Rete")
         } footer: {
-            Text("In LocalDevVPN imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32, e qui lascia 'Override Peer IP' vuoto e 'Protocollo Attivo' su 'Automatico (SideStore)'. In alternativa attiva EMProxy e importa LocSP_WireGuard.conf nell'app WireGuard (stesso metodo di SideStore).")
+            Text(connectionSectionFooter)
+        }
+    }
+
+    @ViewBuilder
+    private var builtInTunnelControls: some View {
+        HStack(spacing: 10) {
+            if locationManager.builtInVPN.status.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Circle()
+                    .fill(locationManager.builtInVPN.status.accentColor)
+                    .frame(width: 10, height: 10)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(locationManager.builtInVPN.status.displayTitle)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                Text("Device \(locationManager.builtInVPN.tunnelDeviceIP) → Peer \(locationManager.builtInVPN.tunnelFakeIP)")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer()
+
+            if locationManager.builtInVPN.isTunnelExtensionEmbedded {
+                Button {
+                    locationManager.toggleBuiltInTunnel()
+                } label: {
+                    Text(locationManager.builtInVPN.status.isConnected ? "Disconnetti" : "Connetti")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(locationManager.builtInVPN.status.isConnected ? .red : .green)
+                .controlSize(.small)
+                .disabled(locationManager.builtInVPN.status.isBusy)
+            }
+        }
+
+        if let warningMessage = builtInVPNWarningMessage {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(warningMessage)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+
+                Button {
+                    locationManager.switchToWireGuardEMProxy()
+                    draftTunnelMode = .wireGuardEMProxy
+                } label: {
+                    Label("Passa a WireGuard + EMProxy (Apple ID gratuito)", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 4)
+        }
+
+        if locationManager.builtInVPN.isTunnelExtensionEmbedded {
+            DisclosureGroup("Impostazioni IP Tunnel Integrato", isExpanded: $showBuiltInAdvancedIPs) {
+                TextField("Device IP (default 10.7.0.0)", text: $draftBuiltInDeviceIP)
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+                TextField("Peer IP (default 10.7.0.1)", text: $draftBuiltInFakeIP)
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+                TextField("Subnet Mask (default 255.255.255.0)", text: $draftBuiltInMask)
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+
+                Button {
+                    locationManager.updateBuiltInTunnelIPs(
+                        deviceIP: draftBuiltInDeviceIP,
+                        fakeIP: draftBuiltInFakeIP,
+                        subnetMask: draftBuiltInMask
+                    )
+                } label: {
+                    Label("Applica IP Tunnel Integrato", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+
+                Button(role: .destructive) {
+                    Task {
+                        await locationManager.builtInVPN.resetProfile()
+                    }
+                } label: {
+                    Label("Ripristina Profilo VPN di Sistema", systemImage: "trash")
+                        .font(.caption)
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    @ViewBuilder
+    private var wireGuardEMProxyControls: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(locationManager.isEMProxyRunning ? .green : .orange)
+                .frame(width: 10, height: 10)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("EMProxy Server (WireGuard)")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                Text(locationManager.isEMProxyRunning
+                     ? "In ascolto su 127.0.0.1:51820 • Peer 10.7.0.1"
+                     : "Avvio EMProxy in corso...")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+            }
+        }
+
+        Button {
+            locationManager.manualRestartEMProxyAndReconnect()
+        } label: {
+            Label("Riavvia EMProxy e Handshake WireGuard", systemImage: "bolt.horizontal.circle.fill")
+                .fontWeight(.semibold)
+        }
+
+        if let wgURL = wireGuardConfigURL {
+            ShareLink(item: wgURL) {
+                Label("Esporta Config WireGuard (LocSP_WireGuard.conf)", systemImage: "square.and.arrow.up")
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Configurazione rapida WireGuard (funziona con Apple ID gratuito):")
+                .font(.caption)
+                .fontWeight(.semibold)
+            Text("1. Esporta LocSP_WireGuard.conf e importalo nell'app ufficiale WireGuard (App Store).\n2. Attiva il tunnel nell'app WireGuard.\n3. Torna su LocSP: EMProxy esegue automaticamente l'handshake su 10.7.0.1 (nessun bisogno di LocalDevVPN).")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var builtInVPNWarningMessage: String? {
+        switch locationManager.builtInVPN.status {
+        case .unavailable(let msg), .error(let msg):
+            return msg
+        default:
+            return locationManager.builtInVPN.lastError
+        }
+    }
+
+    private var connectionSectionFooter: String {
+        switch draftTunnelMode {
+        case .builtInVPN:
+            return "Crea un tunnel loopback locale integrato identico a LocalDevVPN (nessuna app esterna richiesta). Richiede firma con certificato/Account Developer Apple (o TrollStore). Con Apple ID gratuito su SideStore usa la modalità WireGuard + EMProxy."
+        case .wireGuardEMProxy:
+            return "Usa il server EMProxy integrato (127.0.0.1:51820) insieme all'app gratuita WireGuard dall'App Store. Funziona al 100% anche con Apple ID gratuito su SideStore e forza automaticamente il peer 10.7.0.1 senza cercare LocalDevVPN."
+        case .externalLocalVPN:
+            return "Usa una VPN loopback esterna (LocalDevVPN / StosVPN). In LocalDevVPN imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32, lasciando Override Peer IP vuoto."
+        case .remoteServer:
+            return "Connette LocSP direttamente a un indirizzo IP remoto specificato sopra."
         }
     }
 
@@ -493,7 +655,7 @@ struct PairingSettingsView: View {
         Section("Requisiti Rapidi") {
             Label("1. Attiva Modalità Sviluppatore in Impostazioni → Privacy e sicurezza.", systemImage: "1.circle")
                 .font(.caption)
-            Label("2. Attiva LocalDevVPN (o StosVPN) sia in Wi-Fi che su Dati Mobili.", systemImage: "2.circle")
+            Label("2. Attiva il Tunnel Integrato LocSP (certificato/Developer) oppure WireGuard + EMProxy (Apple ID gratuito).", systemImage: "2.circle")
                 .font(.caption)
             Label("3. Importa lo stesso file di pairing usato da SideStore.", systemImage: "3.circle")
                 .font(.caption)
@@ -534,7 +696,7 @@ struct PairingSettingsView: View {
         case .noPairing:
             return "Importa il pairing file di SideStore."
         case .checking:
-            return "Ricerca tunnel LocalDevVPN..."
+            return "Ricerca tunnel \(locationManager.tunnelMode.shortName)..."
         case .ready:
             return locationManager.isDDIMounted ? "DDI montato • Pronto al GPS spoofing" : "DDI verrà montato automaticamente all'avvio"
         case .warning(let detail):

@@ -15,7 +15,8 @@ Dopo il pairing iniziale, LocSP funziona interamente **on-device senza computer*
   - Supporto al **Pairing Wireless** tramite Bonjour (`_remotepairing-pairable-host._tcp.`).
 - **Rilevamento automatico porta Bonjour**: risolve dinamicamente la porta di `remotepairingd` (`_remotepairing._tcp.`) quando iOS la sposta dalla porta predefinita `49152`.
 - **Supporto Wi-Fi e Dati Mobili (4G/5G)**:
-  - Gestione nativa di **LocalDevVPN / StosVPN** e alternativa integrata **EMProxy Server (WireGuard)**.
+  - **Tunnel Integrato LocSP (`LocSPTunnel.appex`)**: estensione `NEPacketTunnelProvider` incorporata direttamente nell'app (stesso meccanismo di loopback IPv4 di LocalDevVPN, nessuna app VPN esterna richiesta con account Developer/certificato).
+  - **WireGuard + EMProxy integrato**: server `EMProxy` su `127.0.0.1:51820` con handshake automatico e riavvio automatico al rientro in primo piano, ideale con Apple ID gratuito su SideStore e l'app ufficiale WireGuard da App Store.
   - Conservazione del tunnel RSD attivo nel passaggio Modalità Aereo → 4G/5G con keep-alive periodico e montaggio automatico del Developer Disk Image (DDI).
 - **Simulazione GPS avanzata**:
   - **Punto Fisso**: tocca la mappa, cerca un indirizzo o inserisci coordinate decimali manuali.
@@ -33,7 +34,7 @@ Dopo il pairing iniziale, LocSP funziona interamente **on-device senza computer*
 | **Versione iOS** | iOS 17.0 o successivo (testato fino a iOS 27.2.1) |
 | **Modalità Sviluppatore** | Attiva in `Impostazioni → Privacy e sicurezza → Modalità sviluppatore` |
 | **Permesso Rete Locale** | Abilitato per LocSP in `Impostazioni → Privacy e sicurezza → Rete locale` |
-| **Tunnel VPN Locale** | **LocalDevVPN** (consigliato), **StosVPN** oppure **WireGuard** con **EMProxy** integrato |
+| **Tunnel VPN Locale** | **Tunnel Integrato LocSP** (nessuna app esterna con account Developer/certificato) oppure **WireGuard** (App Store) + **EMProxy** (Apple ID gratuito su SideStore) |
 | **Sideloading & Pairing** | **SideStore** + **iLoader** (o `idevice_pair`) per installazione e creazione del pairing file |
 
 ---
@@ -43,9 +44,11 @@ Dopo il pairing iniziale, LocSP funziona interamente **on-device senza computer*
 ### Passaggio A — Ottenere il file `.ipa` di LocSP
 
 1. Apri la repository su GitHub e vai nella scheda **Actions**.
-2. Seleziona l'ultima esecuzione completata del workflow **`Build LocSP IPA (Native Minimuxer + SideStore Pairing)`** (oppure avvialo manualmente con **Run workflow**).
-3. Scarica l'artifact **`LocSP-IPA`** ed estrai il file **`LocSP-unsigned.ipa`**.
-4. Trasferisci `LocSP-unsigned.ipa` sul tuo iPhone (tramite AirDrop, iCloud Drive o l'app **File**).
+2. Seleziona l'ultima esecuzione completata del workflow **`Build LocSP IPA (Native Minimuxer + Built-In Tunnel + SideStore Pairing)`** (oppure avvialo manualmente con **Run workflow**).
+3. Scarica l'artifact adatto al tuo metodo di firma:
+   - **`LocSP-IPA` (`LocSP-unsigned.ipa`)**: versione completa con l'estensione **`LocSPTunnel.appex`** integrata. Consigliata se firmi con **Account Apple Developer a pagamento**, certificato Enterprise/di firma o **TrollStore** (permette di usare il **Tunnel Integrato LocSP** senza alcuna app VPN esterna).
+   - **`LocSP-IPA-FreeAppleID` (`LocSP-FreeAppleID-unsigned.ipa`)**: versione senza estensione `LocSPTunnel.appex`. Consigliata se firmi con **Apple ID gratuito su SideStore** (Apple non consente l'entitlement `packet-tunnel-provider` agli account gratuiti). Si imposta automaticamente su **WireGuard + EMProxy** al primo avvio.
+4. Trasferisci il file `.ipa` scelto sul tuo iPhone (tramite AirDrop, iCloud Drive o l'app **File**).
 
 ### Passaggio B — Preparare SideStore con iLoader (se non già installato)
 
@@ -74,32 +77,36 @@ Se non hai ancora **SideStore** sul tuo iPhone:
 
 ---
 
-## 2. Configurazione di LocalDevVPN (e alternativa WireGuard + EMProxy)
+## 2. Configurazione del Tunnel Locale (Integrato o WireGuard + EMProxy)
 
 Su iOS le app di terze parti non possono autenticarsi direttamente sui servizi di sistema tramite `127.0.0.1` (`remotepairingd` ignora l'handshake proveniente dal loopback diretto e `lockdownd` restituisce `EPERM`). Per questo motivo SideStore e LocSP utilizzano una **VPN di loopback locale** interamente on-device: il traffico internet **non viene mai inviato a server esterni** e il tuo indirizzo IP pubblico non cambia.
 
-### Opzione 1 — LocalDevVPN (consigliata)
+### Opzione 1 — Tunnel Integrato LocSP (nessuna app esterna, stile LocalDevVPN)
 
-1. Apri **LocalDevVPN** sull'iPhone.
-2. Accetta la creazione del profilo VPN personale iOS quando richiesto.
-3. Verifica le impostazioni di rete (icona ingranaggio in alto a destra):
-   - Configurazione standard: interfaccia tunnel su `10.7.0.x` (es. `utun` locale `10.7.0.1` con peer `10.7.0.2`, oppure **Tunnel IP `10.7.0.2/30`** e **Device IP `10.7.0.1/32`** a seconda della versione di LocalDevVPN).
-   - Se cambi i valori, tocca **Save & Apply** e riconnetti il tunnel.
-4. Tocca **Connect** in LocalDevVPN e assicurati che l'icona **VPN** sia attiva.
-5. In **LocSP → Pairing (⚙️)**:
-   - Imposta **Modalità** su **`LocalDevVPN / StosVPN`**.
-   - Lascia **`Override Peer IP`** **vuoto** (rilevamento automatico).
-   - Lascia **`Porta RemotePairing`** **vuota** (rilevamento automatico via Bonjour).
-   - Imposta **`Protocollo Attivo`** su **`Automatico (SideStore)`**.
+Disponibile nella build **`LocSP-unsigned.ipa`** firmata con account Apple Developer a pagamento, certificato di firma o TrollStore:
 
-### Opzione 2 — WireGuard + EMProxy integrato (alternativa stile SideStore)
+1. Apri **LocSP → Pairing & Tunnel (⚙️) → Tunnel VPN / Dati Mobili / Rete**.
+2. Seleziona **Modalità Tunnel → `Tunnel Integrato LocSP`**.
+3. Tocca **`Connetti`** (oppure il pulsante **`VPN`** direttamente nella schermata mappa) e accetta la creazione del profilo VPN personale di iOS.
+4. LocSP avvia il proprio `NEPacketTunnelProvider` (`Device 10.7.0.0 → Peer 10.7.0.1`, personalizzabile in *Impostazioni IP Tunnel Integrato*) e si connette automaticamente.
 
-Se preferisci usare l'app ufficiale **WireGuard** al posto di LocalDevVPN:
+### Opzione 2 — WireGuard + EMProxy integrato (consigliata con Apple ID gratuito su SideStore)
 
-1. In **LocSP → Pairing (⚙️) → Tunnel VPN / Dati Mobili / Rete**, attiva l'interruttore **`EMProxy Server (WireGuard)`** (avvia il server locale su `127.0.0.1:51820`).
-2. Tocca **`Esporta Config WireGuard (LocSP_WireGuard.conf)`** e salvalo nell'app **File** oppure condividilo direttamente verso **WireGuard**.
-3. Apri **WireGuard**, tocca **`+` → Crea da file o archivio** e importa `LocSP_WireGuard.conf`.
-4. Attiva il tunnel nell'app WireGuard e torna su **LocSP**.
+Funziona con entrambe le build ed è la modalità predefinita in **`LocSP-FreeAppleID-unsigned.ipa`** (non richiede LocalDevVPN):
+
+1. Installa l'app gratuita **WireGuard** dall'App Store.
+2. In **LocSP → Pairing & Tunnel (⚙️) → Tunnel VPN / Dati Mobili / Rete**, imposta **Modalità Tunnel** su **`WireGuard + EMProxy`**.
+3. Verifica che **EMProxy Server (WireGuard)** risulti in ascolto su `127.0.0.1:51820` (peer automatico `10.7.0.1`).
+4. Tocca **`Esporta Config WireGuard (LocSP_WireGuard.conf)`** e salvalo nell'app **File** oppure condividilo direttamente verso **WireGuard**.
+5. Apri **WireGuard**, tocca **`+` → Crea da file o archivio**, importa `LocSP_WireGuard.conf` e attiva il tunnel.
+6. Torna su **LocSP**: l'app riavvia automaticamente il socket UDP di EMProxy ed esegue l'handshake con WireGuard su `10.7.0.1` (puoi forzarlo in qualsiasi momento con **`Riavvia EMProxy e Handshake WireGuard`**).
+
+### Opzione 3 — VPN Esterna (LocalDevVPN / StosVPN)
+
+Se hai già **LocalDevVPN** o **StosVPN** installata sul dispositivo:
+
+1. Seleziona **Modalità Tunnel → `VPN Esterna (LocalDevVPN / StosVPN)`** in LocSP.
+2. Attiva il tunnel nell'app VPN esterna (`Tunnel IP 10.7.0.2/30` e `Device IP 10.7.0.1/32`), lasciando **`Override Peer IP`** vuoto in LocSP.
 
 ---
 
@@ -201,15 +208,14 @@ Su iOS recente, quando il Wi-Fi è spento e i Dati Mobili sono attivi, il daemon
 - **Avvia / Annulla Pairing Wireless (SideStore)**: pubblica l'host Bonjour `_remotepairing-pairable-host._tcp.` e mostra il PIN a 6 cifre quando un dispositivo si collega.
 
 #### 4. Tunnel VPN / Dati Mobili / Rete
-- **Modalità (`LocalDevVPN / StosVPN` vs `Server Remoto`)**:
-  - Usa sempre **`LocalDevVPN / StosVPN`** per utilizzare LocSP sullo stesso iPhone.
-  - Usa **`Server Remoto`** solo per connetterti a un altro dispositivo sulla LAN/VPN specificandone l'IP.
-- **Override Peer IP**: opzionale; lascialo **vuoto** per il rilevamento automatico del peer VPN. Se impostato, compare il pulsante **`Ripristina Override IP (Auto)`**.
+- **Modalità Tunnel**:
+  - `Tunnel Integrato LocSP`: gestisce la connessione VPN integrata (`LocSPTunnel.appex`), con controlli **Connetti / Disconnetti**, configurazione IP avanzata (`Device IP`, `Peer IP`, `Subnet Mask`) e ripristino del profilo VPN di sistema.
+  - `WireGuard + EMProxy`: avvia il server locale `EMProxy` (`127.0.0.1:51820`), forza il peer `10.7.0.1`, offre il pulsante **`Riavvia EMProxy e Handshake WireGuard`** e la condivisione di **`LocSP_WireGuard.conf`**.
+  - `VPN Esterna (LocalDevVPN / StosVPN)`: utilizza una VPN locale esterna, con **Override Peer IP** opzionale (vuoto = auto).
+  - `Server Remoto`: connette LocSP a un indirizzo IP remoto specificato manualmente.
 - **Porta RemotePairing**: opzionale; lasciala **vuota** per la ricerca automatica via Bonjour (con fallback su `49152`).
 - **Salva e Verifica Connessione**: salva le preferenze di rete e testa subito il tunnel.
 - **Cerca Porta Bonjour (`_remotepairing._tcp`)**: scansiona la rete locale e mostra i servizi `_remotepairing._tcp.` rilevati con hostname, indirizzi IP risolti e porta attiva; toccando una voce la porta viene applicata e salvata subito.
-- **EMProxy Server (WireGuard)**: attiva/disattiva il server WireGuard locale integrato (`127.0.0.1:51820`) compatibile con SideStore.
-- **Esporta Config WireGuard (`LocSP_WireGuard.conf`)**: genera e condivide il profilo pronto da importare nell'app WireGuard.
 
 #### 5. Developer Disk Image (iOS 17+)
 - **Cache DDI offline**: indica se i 3 file (`Image.dmg`, `Image.dmg.trustcache`, `BuildManifest.plist`) sono già scaricati e validati in `Documents/DMG/`.
@@ -244,24 +250,31 @@ Su iOS recente, quando il Wi-Fi è spento e i Dati Mobili sono attivi, il daemon
 LocSP/
 ├── LocSP/
 │   ├── LocSPApp.swift               # Entry point SwiftUI
-│   ├── ContentView.swift            # Mappa MapKit, ricerca luoghi, controlli Punto Fisso / Percorso
-│   ├── LocationManager.swift        # Gestione Minimuxer, pairing, keep-alive RSD, DDI, EMProxy e simulazione GPS
-│   ├── PairingSettingsView.swift    # UI impostazioni pairing, Bonjour, VPN, DDI e log viewer
+│   ├── ContentView.swift            # Mappa MapKit, toggle rapido VPN integrata, controlli Punto Fisso / Percorso
+│   ├── LocationManager.swift        # Gestione Minimuxer, pairing, 4 modalità tunnel, keep-alive RSD, DDI, EMProxy
+│   ├── BuiltInVPNManager.swift      # Controller NETunnelProviderManager con discovery dinamico dell'AppEx
+│   ├── PairingSettingsView.swift    # UI impostazioni tunnel, pairing, Bonjour, DDI e log viewer
 │   ├── BonjourPortDiscovery.swift   # Risolutore Bonjour (_remotepairing._tcp.) con estrazione porta e IP
 │   ├── LocSPLogger.swift            # Logger persistente, snapshot diagnostici, TCP matrix e redazione segreti
+│   ├── LocSP.entitlements           # Entitlements allow-vpn e packet-tunnel-provider (build Full)
 │   └── Info.plist                   # Dichiarazioni Bonjour, Rete Locale, UIFileSharingEnabled
+├── LocSPTunnel/
+│   ├── PacketTunnelProvider.swift   # NEPacketTunnelProvider loopback IPv4 integrato (equivalente LocalDevVPN)
+│   ├── LocSPTunnel.entitlements     # Entitlement packet-tunnel-provider per l'estensione
+│   └── Info.plist                   # Configurazione estensione com.apple.networkextension.packet-tunnel
 ├── Dependencies/
 │   └── Minimuxer/                   # Stack SideStore Minimuxer + DeviceGateway + EMProxy + IDevice FFI
-├── project.yml                      # Specifica XcodeGen (iOS 17.0+, bundle com.kred.locsp)
-└── .github/workflows/build.yml      # CI macOS: build Rust idevice + XcodeGen + archive IPA unsigned
+├── project.yml                      # Specifica XcodeGen (app LocSP + app-extension LocSPTunnel)
+└── .github/workflows/build.yml      # CI macOS: build Rust idevice + XcodeGen + 2 IPA (Full e Free Apple ID)
 ```
 
 ### Compilazione automatica via GitHub Actions
 
 Il workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) esegue automaticamente su macOS:
 1. Compilazione di `SideStore/idevice` (`v0.1.68-ss-3e55c84`) per `aarch64-apple-ios` con le feature `obfuscate` e `location_simulation` (con caching di `IDevice.xcframework` e verifica dei simboli FFI).
-2. Generazione del progetto Xcode con `xcodegen generate` a partire da [`project.yml`](project.yml).
-3. Risoluzione dei pacchetti Swift, archiviazione `Release` unsigned (`generic/platform=iOS`) e impacchettamento dell'artifact **`LocSP-unsigned.ipa`**.
+2. Generazione del progetto Xcode con `xcodegen generate` a partire da [`project.yml`](project.yml) (app principale `LocSP` + estensione `LocSPTunnel`).
+3. Risoluzione dei pacchetti Swift, archiviazione `Release` unsigned (`generic/platform=iOS`) e verifica della presenza di `LocSP.app/PlugIns/LocSPTunnel.appex`.
+4. Creazione dei due artifact: **`LocSP-IPA`** (`LocSP-unsigned.ipa` con tunnel integrato e firma ad-hoc con entitlements) e **`LocSP-IPA-FreeAppleID`** (`LocSP-FreeAppleID-unsigned.ipa` senza AppEx per Apple ID gratuito su SideStore).
 
 ---
 

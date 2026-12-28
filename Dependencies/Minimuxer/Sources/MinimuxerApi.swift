@@ -316,6 +316,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
 
 public protocol EMProxyAPI: AnyObject, Sendable {
     func start(host: String, port: UInt16) async throws
+    func restart(host: String, port: UInt16) async throws
     func setHandshakeClient(host: String, port: UInt16, enabled: Bool)
     func stop() async throws
 }
@@ -323,6 +324,9 @@ public protocol EMProxyAPI: AnyObject, Sendable {
 public extension EMProxyAPI {
     func start() async throws {
         try await start(host: MinimuxerConstants.empServerHost, port: MinimuxerConstants.empServerPort)
+    }
+    func restart() async throws {
+        try await restart(host: MinimuxerConstants.empServerHost, port: MinimuxerConstants.empServerPort)
     }
     func setHandshakeClient(host: String, port: UInt16) {
         setHandshakeClient(host: host, port: port, enabled: true)

@@ -1,4 +1,4 @@
-name: Build LocSP IPA (Native Minimuxer + SideStore Pairing)
+name: Build LocSP IPA (Native Minimuxer + Built-In Tunnel + SideStore Pairing)
 
 on:
   push:
@@ -103,7 +103,7 @@ jobs:
             -scheme LocSP \
             -derivedDataPath build/DerivedData
 
-      - name: Build App (Unsigned)
+      - name: Build App & LocSPTunnel Extension (Unsigned)
         run: |
           set -o pipefail
           mkdir -p build
@@ -122,16 +122,60 @@ jobs:
               exit 1
             }
 
-      - name: Package IPA
+      - name: Package IPAs (Full with LocSPTunnel + Free Apple ID without AppEx)
         run: |
-          set -e
+          set -euo pipefail
+          APP_SRC="build/LocSP.xcarchive/Products/Applications/LocSP.app"
+          if [ ! -d "$APP_SRC" ]; then
+            echo "ERRORE: $APP_SRC non trovato nell'archivio!"
+            exit 1
+          fi
+          if [ ! -d "$APP_SRC/PlugIns/LocSPTunnel.appex" ]; then
+            echo "ERRORE: Estensione LocSPTunnel.appex non incorporata in $APP_SRC/PlugIns!"
+            ls -la "$APP_SRC" || true
+            exit 1
+          fi
+          echo "Verificata estensione incorporata: $APP_SRC/PlugIns/LocSPTunnel.appex"
+
+          # 1) Full IPA (with embedded LocSPTunnel.appex + ad-hoc NetworkExtension entitlements)
+          #    For Paid Apple Developer / Enterprise / signing certs / TrollStore / LiveContainer
           rm -rf Payload LocSP-unsigned.ipa
           mkdir -p Payload
-          cp -R build/LocSP.xcarchive/Products/Applications/LocSP.app Payload/
+          cp -R "$APP_SRC" Payload/
+          if [ -d Payload/LocSP.app/Frameworks ]; then
+            for fw in Payload/LocSP.app/Frameworks/*; do
+              [ -e "$fw" ] && codesign --force --sign - "$fw"
+            done
+          fi
+          codesign --force --sign - --entitlements LocSPTunnel/LocSPTunnel.entitlements Payload/LocSP.app/PlugIns/LocSPTunnel.appex
+          codesign --force --sign - --entitlements LocSP/LocSP.entitlements Payload/LocSP.app
           zip -r LocSP-unsigned.ipa Payload
 
-      - name: Upload IPA Artifact
+          # 2) Free Apple ID IPA (without LocSPTunnel.appex or restricted NetworkExtension entitlements)
+          #    For SideStore / AltStore / Sideloadly with Free Apple ID — defaults automatically to WireGuard + EMProxy
+          rm -rf Payload LocSP-FreeAppleID-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_SRC" Payload/
+          rm -rf Payload/LocSP.app/PlugIns/LocSPTunnel.appex
+          rmdir Payload/LocSP.app/PlugIns 2>/dev/null || true
+          if [ -d Payload/LocSP.app/Frameworks ]; then
+            for fw in Payload/LocSP.app/Frameworks/*; do
+              [ -e "$fw" ] && codesign --force --sign - "$fw"
+            done
+          fi
+          codesign --force --sign - Payload/LocSP.app
+          zip -r LocSP-FreeAppleID-unsigned.ipa Payload
+
+          ls -lh LocSP-unsigned.ipa LocSP-FreeAppleID-unsigned.ipa
+
+      - name: Upload Full IPA Artifact (with Built-In Tunnel)
         uses: actions/upload-artifact@v4
         with:
           name: LocSP-IPA
           path: LocSP-unsigned.ipa
+
+      - name: Upload Free Apple ID IPA Artifact (WireGuard + EMProxy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocSP-IPA-FreeAppleID
+          path: LocSP-FreeAppleID-unsigned.ipa

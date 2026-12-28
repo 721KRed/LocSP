@@ -141,14 +141,14 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 let hasActiveEndpoint = await self.endpoint.isInitialized
                 if !uTunPresent && !hasActiveEndpoint {
                     debugLog("[minimuxer] minimuxer not ready: no utun interface found")
-                    return .failure(.noVPN("No utun interface detected — LocalDevVPN is not connected"))
+                    return .failure(.noVPN("No utun interface detected — local VPN tunnel is not connected"))
                 }
 
                 // check iKEv2 too if in lockdown mode and ios >= 26.4
                 if self.gateway.pairingFileType != .rppairing && !net.isIKEv2IPSecAvailable && !hasActiveEndpoint {
                     if #available(iOS 26.4, *) {
                         debugLog("[minimuxer] minimuxer not ready: no ipsec interface (required for lockdown on iOS 26.4+)")
-                        return .failure(.invalidVPN("utun is present but no ipsec/IKEv2 interface found — LocalDevVPN may not support the lockdown protocol on iOS 26.4+"))
+                        return .failure(.invalidVPN("utun is present but no ipsec/IKEv2 interface found — loopback VPN may not support the lockdown protocol on iOS 26.4+"))
                     }
                 }
 

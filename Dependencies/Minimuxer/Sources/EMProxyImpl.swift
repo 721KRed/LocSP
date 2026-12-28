@@ -110,11 +110,29 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
                 }
             }
         }
-        if config.enabled && !config.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await triggerVPNHandshake(host: config.host, port: config.port)
+        if config.enabled {
+            if !config.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await triggerVPNHandshake(host: config.host, port: config.port)
+            } else {
+                await probeVPNHandshake(port: config.port != 0 ? config.port : MinimuxerConstants.lockdowndPort)
+            }
         } else {
-            await probeVPNHandshake(port: config.port != 0 ? config.port : MinimuxerConstants.lockdowndPort)
+            debugLog("[EMProxy] Server bound on \(address) (handshake probe skipped)")
         }
+    }
+
+    /// Cleanly stops any stale/background-reclaimed EMProxy UDP socket before starting a fresh instance
+    /// and running the WireGuard handshake probe (fixes iOS background socket reclamation).
+    public func restart(host: String, port: UInt16) async throws {
+        do {
+            try await stop()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        } catch EMProxyError.serverNotRunning {
+            // Expected on first start
+        } catch {
+            debugLog("[EMProxy] restart() stop returned: \(error.localizedDescription)")
+        }
+        try await start(host: host, port: port)
     }
 
     public func stop() async throws {
@@ -143,16 +161,19 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
             debugLog("[EMProxy] triggerVPNHandshake skipped: host is empty")
             return
         }
-        let timeout = Double(MinimuxerConstants.vpnHandshakeTimeoutNs) / 1_000_000_000.0
+        let timeout = min(4.5, Double(MinimuxerConstants.vpnHandshakeTimeoutNs) / 1_000_000_000.0)
         let startTime = Date()
+        debugLog("[EMProxy] triggerVPNHandshake starting for \(host):\(port) (timeout=\(timeout)s)")
         
         while Date().timeIntervalSince(startTime) < timeout {
             let success = await probeHost(host, port: port)
             if success {
+                debugLog("[EMProxy] triggerVPNHandshake succeeded for \(host):\(port)")
                 return // Tunnel is ready!
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
+        debugLog("[EMProxy] triggerVPNHandshake timed out for \(host):\(port) after \(timeout)s")
     }
 
     private func probeVPNHandshake(port: UInt16) async {
@@ -163,7 +184,7 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
         }
 
         debugLog("[EMProxy] probeVPNHandshake starting for candidates: \(candidates), port: \(port)")
-        let timeout = Double(MinimuxerConstants.vpnHandshakeTimeoutNs) / 1_000_000_000.0
+        let timeout = min(4.5, Double(MinimuxerConstants.vpnHandshakeTimeoutNs) / 1_000_000_000.0)
         let startTime = Date()
 
         while Date().timeIntervalSince(startTime) < timeout {
@@ -240,8 +261,11 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
         switch state {
             case .ready:
                 return true
-            case .failed, .cancelled:
+            case .cancelled:
                 return false
+            case .failed(let error):
+                // POSIX error 61 (ECONNREFUSED) confirms packets traversed WireGuard <-> EMProxy
+                return (error as NSError).code == 61
             case .waiting(let error):
                 // POSIX error 61 is "Connection refused".
                 // This means the tunnel is fully working and routed, but nothing is listening on that port yet.

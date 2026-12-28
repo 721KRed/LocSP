@@ -11,9 +11,9 @@
 	<key>CFBundleName</key>
 	<string>LocSP</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1</string>
+	<string>1.2</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSBonjourServices</key>
@@ -24,7 +24,7 @@
 		<string>_remotepairing-manual-pairing._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>LocSP usa la rete locale per comunicare con LocalDevVPN e i servizi di pairing di SideStore per simulare la posizione GPS.</string>
+	<string>LocSP usa la rete locale per comunicare con il tunnel locale integrato, WireGuard/EMProxy e i servizi di pairing di SideStore per simulare la posizione GPS.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>LocSP utilizza la posizione per centrare la mappa.</string>
 	<key>UIFileSharingEnabled</key>
