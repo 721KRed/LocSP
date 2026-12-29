@@ -39,6 +39,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     private actor State {
         var started = false
         var observationTask: Task<Void, Never>? = nil
+        var debounceTask: Task<Void, Never>? = nil
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
@@ -72,12 +73,24 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         let task = Task.detached { [weak self] in
             for await path in paths {
                 verboseLog("[minimuxer] [net] path changed, status: \(path.status)")
-                await self?.handleNetworkChange()
+                guard let self else { break }
+                await self.scheduleDebouncedNetworkChange()
             }
         }
         await state.with { $0.observationTask = task }
 
         return true
+    }
+
+    private func scheduleDebouncedNetworkChange() async {
+        await state.with { state in
+            state.debounceTask?.cancel()
+            state.debounceTask = Task.detached { [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.handleNetworkChange()
+            }
+        }
     }
     
     private func handleNetworkChange() async {
@@ -186,6 +199,8 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
         self.monitor.cancel()
         await state.with {
+            $0.debounceTask?.cancel()
+            $0.debounceTask = nil
             $0.observationTask?.cancel()
             $0.observationTask = nil
             $0.started = false

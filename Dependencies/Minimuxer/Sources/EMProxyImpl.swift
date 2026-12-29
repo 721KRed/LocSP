@@ -60,8 +60,32 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
         let port: UInt16
         let enabled: Bool
     }
+    private actor LifecycleGate {
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var locked = false
+
+        func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+            if locked {
+                await withCheckedContinuation { cont in
+                    waiters.append(cont)
+                }
+            }
+            locked = true
+            defer {
+                if !waiters.isEmpty {
+                    let next = waiters.removeFirst()
+                    next.resume()
+                } else {
+                    locked = false
+                }
+            }
+            return try await operation()
+        }
+    }
+
     private var handshakeConfig: HandshakeConfig?
     private let handshakeLock = NSLock()
+    private let lifecycleGate = LifecycleGate()
 
     public func setHandshakeClient(host: String, port: UInt16, enabled: Bool) {
         handshakeLock.withLock {
@@ -85,6 +109,12 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
 
 
     public func start(host: String, port: UInt16) async throws {
+        try await lifecycleGate.withLock {
+            try await self.startUnlocked(host: host, port: port)
+        }
+    }
+
+    private func startUnlocked(host: String, port: UInt16) async throws {
         let config = handshakeLock.withLock { self.handshakeConfig }
         guard let config = config else {
             throw EMProxyError.handshakeClientNotConfigured
@@ -122,20 +152,41 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
     }
 
     /// Cleanly stops any stale/background-reclaimed EMProxy UDP socket before starting a fresh instance
-    /// and running the WireGuard handshake probe (fixes iOS background socket reclamation).
+    /// and running the WireGuard handshake probe (serialized to prevent concurrent bind/stop races
+    /// during Airplane Mode and network transitions, with retry on transient EADDRINUSE).
     public func restart(host: String, port: UInt16) async throws {
-        do {
-            try await stop()
-            try? await Task.sleep(nanoseconds: 80_000_000)
-        } catch EMProxyError.serverNotRunning {
-            // Expected on first start
-        } catch {
-            debugLog("[EMProxy] restart() stop returned: \(error.localizedDescription)")
+        try await lifecycleGate.withLock {
+            do {
+                try await self.stopUnlocked()
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            } catch EMProxyError.serverNotRunning {
+                // Expected on first start
+            } catch {
+                debugLog("[EMProxy] restart() stop returned: \(error.localizedDescription)")
+            }
+
+            let retryDelaysNs: [UInt64] = [150_000_000, 300_000_000]
+            var attempt = 0
+            while true {
+                do {
+                    try await self.startUnlocked(host: host, port: port)
+                    return
+                } catch EMProxyError.socketBindFailed where attempt < retryDelaysNs.count {
+                    debugLog("[EMProxy] restart() socketBindFailed (EADDRINUSE), retrying in \(retryDelaysNs[attempt] / 1_000_000)ms...")
+                    try? await Task.sleep(nanoseconds: retryDelaysNs[attempt])
+                    attempt += 1
+                }
+            }
         }
-        try await start(host: host, port: port)
     }
 
     public func stop() async throws {
+        try await lifecycleGate.withLock {
+            try await self.stopUnlocked()
+        }
+    }
+
+    private func stopUnlocked() async throws {
         try await matchingPriority {
             try await withFFIDispatch {
                 switch stop_emotional_damage() {
@@ -165,12 +216,13 @@ public final class EMProxyImpl: @unchecked Sendable, EMProxyAPI {
         let startTime = Date()
         debugLog("[EMProxy] triggerVPNHandshake starting for \(host):\(port) (timeout=\(timeout)s)")
         
-        while Date().timeIntervalSince(startTime) < timeout {
+        while Date().timeIntervalSince(startTime) < timeout && !Task.isCancelled {
             let success = await probeHost(host, port: port)
             if success {
                 debugLog("[EMProxy] triggerVPNHandshake succeeded for \(host):\(port)")
                 return // Tunnel is ready!
             }
+            if Task.isCancelled { return }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
         debugLog("[EMProxy] triggerVPNHandshake timed out for \(host):\(port) after \(timeout)s")

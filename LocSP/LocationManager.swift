@@ -448,6 +448,7 @@ final class LocationManager: ObservableObject {
     @Published var isEMProxyEnabled = false
     @Published var isEMProxyRunning = false
     @Published var isWireGuardEMProxyLoopbackVerified = false
+    @Published var isLegacyWireGuardSubnetDetected = false
 
     // Error log tracking
     @Published var lastErrorLogURL: URL?
@@ -490,11 +491,15 @@ final class LocationManager: ObservableObject {
     private var pendingNetworkRefresh = false
     private var userStoppedBuiltInVPN = false
     private var startedPairingProtocol: PairingProtocol = .unknown
+    private var lastNetworkFingerprint: String = ""
+    private var lastFailedRefreshAt: Date = .distantPast
+    private var lastFailedRefreshFingerprint: String = ""
     private var statusCancellable: AnyCancellable?
     private var pathCancellable: AnyCancellable?
     private var builtInVPNCancellable: AnyCancellable?
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private var autoReconnectTask: Task<Void, Never>?
+    private var liveTunnelVerifyTask: Task<Void, Never>?
     private var autoMountDDITask: Task<Void, Never>?
     private var keepAliveTask: Task<Void, Never>?
     private var singlePointTask: Task<Void, Never>?
@@ -633,6 +638,33 @@ final class LocationManager: ObservableObject {
         }
     }
 
+    private func currentNetworkFingerprint() -> String {
+        let net = Minimuxer.shared.network
+        let utunV4 = net.activeInterfaces
+            .first(where: { $0.type == .vpnUtun && !$0.ip.isEmpty && !$0.ip.contains(":") })
+        let utunTag = utunV4.map { "\($0.name):\($0.ip)/\($0.subnet)" } ?? "none"
+        return "\(net.isWifiSatisfied)|\(net.isCellularSatisfied)|\(net.isWiredSatisfied)|\(net.isUTunAvailable)|\(net.isIKEv2IPSecAvailable)|\(utunTag)"
+    }
+
+    private func teardownStaleTunnelSession(reason: String, keepEMProxy: Bool) async {
+        stopTunnelKeepAlive()
+        autoMountDDITask?.cancel()
+        autoMountDDITask = nil
+        liveTunnelVerifyTask?.cancel()
+        liveTunnelVerifyTask = nil
+        LocSPLogger.shared.log(.info, category: "Lifecycle", "Teardown controllato tunnel (\(reason))")
+
+        if minimuxerStarted || Minimuxer.shared.hasActiveTunnel {
+            try? await Minimuxer.shared.core.stop()
+            minimuxerStarted = false
+        }
+        detectedPeerIP = nil
+        isDDIMounted = false
+        if !keepEMProxy {
+            isWireGuardEMProxyLoopbackVerified = false
+        }
+    }
+
     private func observeMinimuxerStatus() {
         pathCancellable = Minimuxer.shared.network.pathPublisher
             .receive(on: DispatchQueue.main)
@@ -640,46 +672,107 @@ final class LocationManager: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.updateNetworkTransportLabel()
-                    LocSPLogger.shared.log(.info, category: "Network", "Cambio rete rilevato: \(Minimuxer.shared.network.networkSummary)")
 
-                    // Case 1: Tunnel ALREADY LIVE (e.g. established in Airplane Mode) and 4G/5G / Wi-Fi just came back!
-                    // Keep the live tunnel alive and automatically mount DDI once internet is ready for Apple TSS.
                     let net = Minimuxer.shared.network
                     let hasInternet = net.isCellularSatisfied || net.isWifiSatisfied || net.isWiredSatisfied
+                    let hasVPN = net.isUTunAvailable || net.isIKEv2IPSecAvailable
+                    let fingerprint = self.currentNetworkFingerprint()
+                    let fingerprintChanged = (fingerprint != self.lastNetworkFingerprint)
+                    self.lastNetworkFingerprint = fingerprint
+
+                    if fingerprintChanged {
+                        LocSPLogger.shared.log(.info, category: "Network", "Cambio rete reale: \(net.networkSummary) [fp=\(fingerprint)]")
+                    }
+
+                    // Case 0: VPN interface vanished completely in localVPN mode -> controlled teardown!
+                    if self.connectionMode == .localVPN && !hasVPN {
+                        self.autoReconnectTask?.cancel()
+                        self.autoReconnectTask = nil
+                        if self.minimuxerStarted || Minimuxer.shared.hasActiveTunnel || self.connectionHealth.isReady {
+                            await self.teardownStaleTunnelSession(reason: "interfaccia VPN scomparsa", keepEMProxy: false)
+                            if self.hasAnyPairingFile {
+                                let msg = self.friendlyMinimuxerMessage(.noVPN("VPN interface vanished"))
+                                self.connectionHealth = .warning(msg)
+                                if !self.isSimulating && !self.isWalkingRoute {
+                                    self.statusMessage = msg
+                                }
+                            }
+                        } else {
+                            self.isWireGuardEMProxyLoopbackVerified = false
+                        }
+                        return
+                    }
+
+                    // Case 1: Tunnel ALREADY LIVE (e.g. established in Airplane Mode) and network changed
+                    // (e.g. Airplane Mode OFF -> 4G/5G returns, or Wi-Fi <-> Cellular).
+                    // Actively verify tunnel health after WireGuard/iOS route settle; if broken, cleanly tear down and recover!
                     if self.connectionHealth.isReady && Minimuxer.shared.hasActiveTunnel {
                         self.startTunnelKeepAlive()
-                        if hasInternet && !self.isDDIMounted && !self.isMountingDDI && !self.isBusy {
-                            self.autoMountDDITask?.cancel()
-                            self.autoMountDDITask = Task { [weak self] in
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                guard !Task.isCancelled, let self else { return }
-                                if self.connectionHealth.isReady && Minimuxer.shared.hasActiveTunnel && !self.isDDIMounted && !self.isMountingDDI {
-                                    LocSPLogger.shared.log(.info, category: "DDI", "Rete tornata attiva con tunnel RSD vivo: avvio montaggio automatico DDI...")
-                                    self.mountDDIManually()
+                        guard fingerprintChanged else { return }
+                        self.liveTunnelVerifyTask?.cancel()
+                        self.liveTunnelVerifyTask = Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: 750_000_000)
+                            guard !Task.isCancelled, let self else { return }
+                            guard self.connectionHealth.isReady, Minimuxer.shared.hasActiveTunnel else { return }
+
+                            let alive = (try? await Minimuxer.shared.core.fetchUDID()) != nil
+                            if alive {
+                                LocSPLogger.shared.log(.info, category: "Lifecycle", "Tunnel RSD verificato vivo dopo cambio rete (\(self.networkTransportLabel))")
+                                let curNet = Minimuxer.shared.network
+                                let internetReady = curNet.isCellularSatisfied || curNet.isWifiSatisfied || curNet.isWiredSatisfied
+                                if internetReady && !self.isDDIMounted && !self.isMountingDDI && !self.isBusy {
+                                    self.autoMountDDITask?.cancel()
+                                    self.autoMountDDITask = Task { [weak self] in
+                                        try? await Task.sleep(nanoseconds: 800_000_000)
+                                        guard !Task.isCancelled, let self else { return }
+                                        if self.connectionHealth.isReady && Minimuxer.shared.hasActiveTunnel && !self.isDDIMounted && !self.isMountingDDI {
+                                            LocSPLogger.shared.log(.info, category: "DDI", "Rete tornata attiva con tunnel RSD vivo: avvio montaggio automatico DDI...")
+                                            self.mountDDIManually()
+                                        }
+                                    }
+                                }
+                            } else {
+                                LocSPLogger.shared.log(.warn, category: "Lifecycle", "Tunnel RSD interrotto al cambio rete / modalità aereo: eseguo teardown pulito e ripristino...")
+                                await self.teardownStaleTunnelSession(reason: "tunnel interrotto al cambio rete", keepEMProxy: false)
+                                if self.tunnelMode == .wireGuardEMProxy {
+                                    await self.restartEMProxyAndHandshake(triggerHandshake: Minimuxer.shared.network.isUTunAvailable)
+                                }
+                                if self.hasAnyPairingFile {
+                                    await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
                                 }
                             }
                         }
                         return
                     }
 
-                    // Case 2: Not connected yet — auto-reconnect immediately after Airplane Mode ON or VPN toggle
-                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI {
-                        if self.isRefreshingConnection {
+                    // Case 2: Not connected yet — deduplicate identical Cellular NWPath bursts to stop error-log storms!
+                    guard self.hasAnyPairingFile, !self.connectionHealth.isReady, !self.isBusy, !self.isMountingDDI else {
+                        return
+                    }
+                    let recentlyFailedSameNetwork = (fingerprint == self.lastFailedRefreshFingerprint)
+                        && (Date().timeIntervalSince(self.lastFailedRefreshAt) < 4.5)
+                    if !fingerprintChanged && recentlyFailedSameNetwork {
+                        return
+                    }
+
+                    if self.isRefreshingConnection {
+                        if fingerprintChanged {
                             self.pendingNetworkRefresh = true
-                            return
                         }
-                        self.autoReconnectTask?.cancel()
-                        let isOfflineTunnelReady = !hasInternet && (net.isUTunAvailable || net.isIKEv2IPSecAvailable)
-                        let delayNs: UInt64 = isOfflineTunnelReady ? 250_000_000 : 400_000_000
-                        self.autoReconnectTask = Task { [weak self] in
-                            try? await Task.sleep(nanoseconds: delayNs)
-                            guard !Task.isCancelled, let self else { return }
-                            if self.hasAnyPairingFile && !self.connectionHealth.isReady {
-                                if self.isRefreshingConnection {
-                                    self.pendingNetworkRefresh = true
-                                } else {
-                                    await self.refreshConnectionStatus(autoStartTunnel: false)
-                                }
+                        return
+                    }
+
+                    self.autoReconnectTask?.cancel()
+                    let isOfflineTunnelReady = !hasInternet && hasVPN
+                    let delayNs: UInt64 = isOfflineTunnelReady ? 300_000_000 : 500_000_000
+                    self.autoReconnectTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        guard !Task.isCancelled, let self else { return }
+                        if self.hasAnyPairingFile && !self.connectionHealth.isReady {
+                            if self.isRefreshingConnection {
+                                self.pendingNetworkRefresh = true
+                            } else {
+                                await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
                             }
                         }
                     }
@@ -721,6 +814,7 @@ final class LocationManager: ObservableObject {
     private func startTunnelKeepAlive() {
         guard keepAliveTask == nil else { return }
         keepAliveTask = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 guard !Task.isCancelled, let self else { break }
@@ -730,9 +824,23 @@ final class LocationManager: ObservableObject {
                 guard !self.isBusy, !self.isMountingDDI else { continue }
                 do {
                     _ = try await Minimuxer.shared.core.fetchUDID()
+                    consecutiveFailures = 0
                     LocSPLogger.shared.log(.debug, category: "KeepAlive", "Ping tunnel RSD OK")
                 } catch {
-                    LocSPLogger.shared.log(.warn, category: "KeepAlive", "Ping tunnel RSD fallito: \(error.localizedDescription)")
+                    consecutiveFailures += 1
+                    LocSPLogger.shared.log(.warn, category: "KeepAlive", "Ping tunnel RSD fallito (\(consecutiveFailures)/2): \(error.localizedDescription)")
+                    if consecutiveFailures < 2 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        continue
+                    }
+                    // Controlled teardown after 2 consecutive failures so UI never stays falsely green
+                    await self.teardownStaleTunnelSession(reason: "keep-alive fallito 2 volte", keepEMProxy: false)
+                    if self.tunnelMode == .wireGuardEMProxy && Minimuxer.shared.network.isUTunAvailable {
+                        await self.restartEMProxyAndHandshake(triggerHandshake: true)
+                    }
+                    if self.hasAnyPairingFile {
+                        await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
+                    }
                     break
                 }
             }
@@ -749,6 +857,14 @@ final class LocationManager: ObservableObject {
         let net = Minimuxer.shared.network
         let hasVPN = net.isUTunAvailable || net.isIKEv2IPSecAvailable
         isCellularOnlyWithoutWifi = net.isCellularSatisfied && !net.isWifiSatisfied
+
+        // Detect older WireGuard config still using /24 (255.255.255.0) instead of P2P /32 (255.255.255.255)
+        if tunnelMode == .wireGuardEMProxy {
+            let wgIface = net.activeInterfaces.first { $0.type == .vpnUtun && $0.ip == "10.7.0.10" }
+            isLegacyWireGuardSubnetDetected = (wgIface?.subnet == "255.255.255.0")
+        } else {
+            isLegacyWireGuardSubnetDetected = false
+        }
 
         let activeVpnName: String
         let missingVpnHint: String
@@ -924,7 +1040,7 @@ final class LocationManager: ObservableObject {
         let config = """
         [Interface]
         PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
-        Address = 10.7.0.10/24
+        Address = 10.7.0.10/32
 
         [Peer]
         PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
@@ -1065,7 +1181,10 @@ final class LocationManager: ObservableObject {
         mergedExtra["EffectivePeerIp"] = bindingState.effectivePeerForHandshake()
         mergedExtra["BuiltInVPNStatus"] = builtInVPN.status.displayTitle
         mergedExtra["BuiltInExtensionEmbedded"] = "\(builtInVPN.isTunnelExtensionEmbedded) (\(builtInVPN.resolvedExtensionBundleId))"
+        mergedExtra["BuiltInSigningAudit"] = builtInVPN.signingAudit.summary
         mergedExtra["BuiltInTunnelIPs"] = "device=\(builtInVPN.tunnelDeviceIP), peer=\(builtInVPN.tunnelFakeIP), mask=\(builtInVPN.tunnelSubnetMask)"
+        mergedExtra["WireGuardLoopbackVerified"] = "\(isWireGuardEMProxyLoopbackVerified)"
+        mergedExtra["WireGuardLegacySubnet24"] = "\(isLegacyWireGuardSubnetDetected)"
         mergedExtra["CustomRemotePairingPort"] = customRemotePairingPort > 0 ? "\(customRemotePairingPort)" : "auto (Bonjour)"
         mergedExtra["LiveTunnelActive"] = "\(Minimuxer.shared.hasActiveTunnel)"
         mergedExtra["EMProxyEnabled"] = "\(isEMProxyEnabled) (running=\(isEMProxyRunning))"
@@ -1461,7 +1580,27 @@ final class LocationManager: ObservableObject {
         await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
 
         var lastErrorObj: Error = LocSPError.minimuxerFailed("Minimuxer non risulta pronto.")
+        var didMidLoopEMProxyRecovery = false
         for attempt in 0..<maxAttempts {
+            // During Airplane Mode transitions WireGuard may rebind its UDP socket (wgBumpSockets),
+            // causing 10.7.0.1 probes to shift from ECONNREFUSED(61) to ETIMEDOUT.
+            // Detect that stall inside the retry loop and cleanly re-handshake EMProxy once!
+            if tunnelMode == .wireGuardEMProxy && attempt > 0 && !didMidLoopEMProxyRecovery && Minimuxer.shared.network.isUTunAvailable {
+                let peer = bindingState.effectivePeerForHandshake()
+                let probePort = customRemotePairingPort > 0
+                    ? customRemotePairingPort
+                    : (bindingState.currentCachedBonjourPort() ?? activeServicePort)
+                let probe = NetworkUtils.probeTCP(ip: peer, port: probePort, timeoutMs: 250, quiet: true)
+                if probe.reachable || probe.errnoCode == ECONNREFUSED {
+                    isWireGuardEMProxyLoopbackVerified = true
+                } else if probe.errnoCode == ETIMEDOUT || probe.errnoCode == EHOSTUNREACH || probe.errnoCode == ENETDOWN {
+                    didMidLoopEMProxyRecovery = true
+                    isWireGuardEMProxyLoopbackVerified = false
+                    LocSPLogger.shared.log(.warn, category: "EMProxy", "Stallo tunnel WireGuard rilevato durante cambio rete (\(probe.errorName)): riavvio EMProxy e handshake...")
+                    await restartEMProxyAndHandshake(triggerHandshake: true)
+                }
+            }
+
             await Minimuxer.shared.network.refreshEndpoint()
             updateNetworkTransportLabel()
 
@@ -1577,7 +1716,7 @@ final class LocationManager: ObservableObject {
         throw lastError
     }
 
-    func refreshConnectionStatus(autoStartTunnel: Bool = false) async {
+    func refreshConnectionStatus(autoStartTunnel: Bool = false, isAutomaticRetry: Bool = false) async {
         guard !isRefreshingConnection else {
             pendingNetworkRefresh = true
             return
@@ -1589,8 +1728,8 @@ final class LocationManager: ObservableObject {
             if pendingNetworkRefresh && !connectionHealth.isReady && hasAnyPairingFile {
                 pendingNetworkRefresh = false
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                    await self?.refreshConnectionStatus(autoStartTunnel: false)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    await self?.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
                 }
             }
         }
@@ -1611,6 +1750,7 @@ final class LocationManager: ObservableObject {
         do {
             try await ensureMinimuxerReady(autoStartTunnel: autoStartTunnel)
             startTunnelKeepAlive()
+            lastFailedRefreshFingerprint = ""
             let mounted = (try? await Minimuxer.shared.core.isDDIMounted()) ?? false
             isDDIMounted = mounted
             hasActiveError = false
@@ -1629,10 +1769,24 @@ final class LocationManager: ObservableObject {
         } catch {
             stopTunnelKeepAlive()
             isDDIMounted = false
-            let matrix = await runTCPProbeMatrix()
-            let logURL = logErrorReport(context: "refreshConnectionStatus", error: error, tcpProbeMatrix: matrix)
-            if !isSimulating && !isWalkingRoute {
-                statusMessage = "\(presentableError(error)) • Log salvato: \(logURL.lastPathComponent)"
+            let fp = currentNetworkFingerprint()
+            let sameFailureBurst = isAutomaticRetry
+                && fp == lastFailedRefreshFingerprint
+                && Date().timeIntervalSince(lastFailedRefreshAt) < 10.0
+            lastFailedRefreshFingerprint = fp
+            lastFailedRefreshAt = Date()
+
+            if !sameFailureBurst {
+                let matrix = await runTCPProbeMatrix()
+                let logURL = logErrorReport(context: "refreshConnectionStatus", error: error, tcpProbeMatrix: matrix)
+                if !isSimulating && !isWalkingRoute {
+                    statusMessage = "\(presentableError(error)) • Log salvato: \(logURL.lastPathComponent)"
+                }
+            } else {
+                LocSPLogger.shared.log(.debug, category: "Network", "Report duplicato soppresso per stesso stato rete (\(fp))")
+                if !isSimulating && !isWalkingRoute {
+                    statusMessage = presentableError(error)
+                }
             }
         }
     }

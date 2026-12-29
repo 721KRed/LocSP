@@ -43,14 +43,38 @@ enum BuiltInVPNStatus: Equatable {
     }
 }
 
+struct BuiltInVPNSigningAudit: Equatable {
+    let appBundleId: String
+    let extensionBundleId: String
+    let extensionEmbedded: Bool
+    let bundleIdPrefixValid: Bool
+    let versionsMatch: Bool
+    let appTeamId: String?
+    let extensionTeamId: String?
+    let appProfileNetworkExtensionValues: [String]
+    let extensionProfileNetworkExtensionValues: [String]
+    let hasAppProfileFile: Bool
+    let hasExtensionProfileFile: Bool
+    let summary: String
+
+    var isAuthorizedForPacketTunnel: Bool {
+        extensionEmbedded
+            && bundleIdPrefixValid
+            && appProfileNetworkExtensionValues.contains("packet-tunnel-provider")
+            && extensionProfileNetworkExtensionValues.contains("packet-tunnel-provider")
+    }
+}
+
 /// Manages LocSP's embedded `LocSPTunnel` NEPacketTunnelProvider (exact same mechanism as LocalDevVPN).
 /// Automatically resolves the runtime `.appex` bundle identifier even after sideloading re-signing
-/// (e.g. when SideStore/Feather appends a Team ID suffix to bundle identifiers).
+/// (e.g. when SideStore/Feather appends a Team ID suffix to bundle identifiers) and audits both
+/// provisioning profiles for the `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`) entitlement.
 @MainActor
 final class BuiltInVPNManager: ObservableObject {
     @Published var status: BuiltInVPNStatus = .disconnected
     @Published var isTunnelExtensionEmbedded: Bool = false
     @Published var resolvedExtensionBundleId: String = ""
+    @Published var signingAudit: BuiltInVPNSigningAudit
     @Published var lastError: String?
 
     @Published var tunnelDeviceIP: String
@@ -63,19 +87,32 @@ final class BuiltInVPNManager: ObservableObject {
     private nonisolated(unsafe) var statusObserver: NSObjectProtocol?
 
     init() {
-        self.tunnelDeviceIP = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelDeviceIP") ?? "10.7.0.0"
+        self.tunnelDeviceIP = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelDeviceIP") ?? "10.7.0.2"
         self.tunnelFakeIP = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelFakeIP") ?? "10.7.0.1"
-        self.tunnelSubnetMask = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelSubnetMask") ?? "255.255.255.0"
+        self.tunnelSubnetMask = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelSubnetMask") ?? "255.255.255.255"
+        // 10.7.0.0 is the subnet base. iOS will not deliver packets to it, so the
+        // previous default never reflected traffic onto remotepairingd.
+        if self.tunnelDeviceIP == "10.7.0.0" {
+            self.tunnelDeviceIP = "10.7.0.2"
+            UserDefaults.standard.set("10.7.0.2", forKey: "LocSPBuiltInTunnelDeviceIP")
+        }
+        if self.tunnelSubnetMask == "255.255.255.0" {
+            self.tunnelSubnetMask = "255.255.255.255"
+            UserDefaults.standard.set("255.255.255.255", forKey: "LocSPBuiltInTunnelSubnetMask")
+        }
 
-        let detected = Self.discoverPacketTunnelExtensionBundleId()
-        self.isTunnelExtensionEmbedded = detected.embedded
-        self.resolvedExtensionBundleId = detected.bundleId
+        let audit = Self.auditProvisioningAndExtension()
+        self.signingAudit = audit
+        self.isTunnelExtensionEmbedded = audit.extensionEmbedded
+        self.resolvedExtensionBundleId = audit.extensionBundleId
 
-        if !detected.embedded {
+        LocSPLogger.shared.log(.info, category: "BuiltInVPN", "Signing audit: \(audit.summary)")
+
+        if !audit.extensionEmbedded {
             self.status = .unavailable("L'estensione LocSPTunnel.appex non è presente in questa build (es. build Free Apple ID senza AppEx). Usa la modalità WireGuard + EMProxy.")
             LocSPLogger.shared.log(.info, category: "BuiltInVPN", "LocSPTunnel.appex non incorporata — modalità Tunnel Integrato non disponibile")
         } else {
-            LocSPLogger.shared.log(.info, category: "BuiltInVPN", "Estensione LocSPTunnel rilevata: \(detected.bundleId)")
+            LocSPLogger.shared.log(.info, category: "BuiltInVPN", "Estensione LocSPTunnel rilevata: \(audit.extensionBundleId)")
             setupStatusObserver()
             Task {
                 await loadPreferences()
@@ -89,34 +126,128 @@ final class BuiltInVPNManager: ObservableObject {
         }
     }
 
-    // MARK: - Discovery
+    // MARK: - Discovery & Provisioning Profile Audit
 
-    private static func discoverPacketTunnelExtensionBundleId() -> (embedded: Bool, bundleId: String) {
-        let fallback = (Bundle.main.bundleIdentifier ?? "com.kred.locsp") + ".LocSPTunnel"
-        guard let plugInsURL = Bundle.main.builtInPlugInsURL,
-              let contents = try? FileManager.default.contentsOfDirectory(
-                at: plugInsURL,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-              ) else {
-            return (false, fallback)
+    func refreshSigningAudit() {
+        let audit = Self.auditProvisioningAndExtension()
+        self.signingAudit = audit
+        self.isTunnelExtensionEmbedded = audit.extensionEmbedded
+        self.resolvedExtensionBundleId = audit.extensionBundleId
+    }
+
+    private static func parseMobileProvision(at url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url),
+              let startToken = "<plist".data(using: .ascii),
+              let endToken = "</plist>".data(using: .ascii),
+              let startRange = data.range(of: startToken),
+              let endRange = data.range(of: endToken, options: .backwards),
+              startRange.lowerBound < endRange.upperBound else {
+            return nil
         }
+        let plistData = data.subdata(in: startRange.lowerBound..<endRange.upperBound)
+        return (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any]
+    }
 
-        for url in contents where url.pathExtension.lowercased() == "appex" {
-            let infoURL = url.appendingPathComponent("Info.plist")
-            guard let data = try? Data(contentsOf: infoURL),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let nsExt = plist["NSExtension"] as? [String: Any],
-                  let pointId = nsExt["NSExtensionPointIdentifier"] as? String,
-                  pointId == "com.apple.networkextension.packet-tunnel",
-                  let extBundleId = plist["CFBundleIdentifier"] as? String,
-                  !extBundleId.isEmpty else {
-                continue
+    private static func extractProvisioningInfo(bundleURL: URL) -> (exists: Bool, teamId: String?, neValues: [String]) {
+        let profileURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
+        guard FileManager.default.fileExists(atPath: profileURL.path) else {
+            return (false, nil, [])
+        }
+        guard let plist = parseMobileProvision(at: profileURL) else {
+            return (true, nil, [])
+        }
+        let teamId = (plist["TeamIdentifier"] as? [String])?.first
+            ?? (plist["Entitlements"] as? [String: Any])?["com.apple.developer.team-identifier"] as? String
+        let entitlements = plist["Entitlements"] as? [String: Any]
+        let neValues = entitlements?["com.apple.developer.networking.networkextension"] as? [String] ?? []
+        return (true, teamId, neValues)
+    }
+
+    private static func auditProvisioningAndExtension() -> BuiltInVPNSigningAudit {
+        let appBundleId = Bundle.main.bundleIdentifier ?? "com.kred.locsp"
+        let appShortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let appBuildVer = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        let appProv = extractProvisioningInfo(bundleURL: Bundle.main.bundleURL)
+
+        var embedded = false
+        var extBundleId = appBundleId + ".LocSPTunnel"
+        var extURL: URL?
+        var extShortVer = ""
+        var extBuildVer = ""
+
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let contents = try? FileManager.default.contentsOfDirectory(
+            at: plugInsURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+           ) {
+            for url in contents where url.pathExtension.lowercased() == "appex" {
+                let infoURL = url.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: infoURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                      let nsExt = plist["NSExtension"] as? [String: Any],
+                      let pointId = nsExt["NSExtensionPointIdentifier"] as? String,
+                      pointId == "com.apple.networkextension.packet-tunnel",
+                      let foundId = plist["CFBundleIdentifier"] as? String,
+                      !foundId.isEmpty else {
+                    continue
+                }
+                embedded = true
+                extBundleId = foundId
+                extURL = url
+                extShortVer = plist["CFBundleShortVersionString"] as? String ?? ""
+                extBuildVer = plist["CFBundleVersion"] as? String ?? ""
+                break
             }
-            return (true, extBundleId)
         }
 
-        return (false, fallback)
+        let extProv = extURL.map { extractProvisioningInfo(bundleURL: $0) } ?? (false, nil, [])
+        let prefixValid = extBundleId.hasPrefix(appBundleId + ".")
+        let versionsMatch = !embedded || (appShortVer == extShortVer && appBuildVer == extBuildVer)
+
+        var issues: [String] = []
+        if !embedded {
+            issues.append("LocSPTunnel.appex non incorporata")
+        } else {
+            if !prefixValid {
+                issues.append("BundleID AppEx (\(extBundleId)) non prefissato da App (\(appBundleId).)")
+            }
+            if !versionsMatch {
+                issues.append("Versione mismatch App(\(appShortVer)/\(appBuildVer)) vs AppEx(\(extShortVer)/\(extBuildVer))")
+            }
+            if appProv.exists && !appProv.neValues.contains("packet-tunnel-provider") {
+                issues.append("Profilo App senza packet-tunnel-provider")
+            }
+            if extProv.exists && !extProv.neValues.contains("packet-tunnel-provider") {
+                issues.append("Profilo AppEx senza packet-tunnel-provider")
+            }
+            if let t1 = appProv.teamId, let t2 = extProv.teamId, t1 != t2 {
+                issues.append("TeamID mismatch App(\(t1)) vs AppEx(\(t2))")
+            }
+        }
+
+        let summary: String
+        if issues.isEmpty {
+            let modeTag = appProv.exists ? "Team=\(appProv.teamId ?? "?"), NE=OK" : "TrollStore/NoProfile"
+            summary = "OK (\(modeTag), App=\(appBundleId), Ext=\(extBundleId))"
+        } else {
+            summary = "MISSING/MISMATCH [\(issues.joined(separator: "; "))] (Team=\(appProv.teamId ?? "none"), AppNE=\(appProv.neValues), ExtNE=\(extProv.neValues))"
+        }
+
+        return BuiltInVPNSigningAudit(
+            appBundleId: appBundleId,
+            extensionBundleId: extBundleId,
+            extensionEmbedded: embedded,
+            bundleIdPrefixValid: prefixValid,
+            versionsMatch: versionsMatch,
+            appTeamId: appProv.teamId,
+            extensionTeamId: extProv.teamId,
+            appProfileNetworkExtensionValues: appProv.neValues,
+            extensionProfileNetworkExtensionValues: extProv.neValues,
+            hasAppProfileFile: appProv.exists,
+            hasExtensionProfileFile: extProv.exists,
+            summary: summary
+        )
     }
 
     // MARK: - Configuration & Lifecycle
@@ -126,9 +257,16 @@ final class BuiltInVPNManager: ObservableObject {
         let cleanFake = fakeIP.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMask = subnetMask.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        tunnelDeviceIP = cleanDev.isEmpty ? "10.7.0.0" : cleanDev
-        tunnelFakeIP = cleanFake.isEmpty ? "10.7.0.1" : cleanFake
-        tunnelSubnetMask = cleanMask.isEmpty ? "255.255.255.0" : cleanMask
+        var resolvedDev = (cleanDev.isEmpty || cleanDev == "10.7.0.0") ? "10.7.0.2" : cleanDev
+        let resolvedFake = cleanFake.isEmpty ? "10.7.0.1" : cleanFake
+        if resolvedDev == resolvedFake {
+            resolvedDev = (resolvedFake == "10.7.0.2") ? "10.7.0.1" : "10.7.0.2"
+        }
+        let resolvedMask = (cleanMask.isEmpty || cleanMask == "255.255.255.0") ? "255.255.255.255" : cleanMask
+
+        tunnelDeviceIP = resolvedDev
+        tunnelFakeIP = resolvedFake
+        tunnelSubnetMask = resolvedMask
 
         UserDefaults.standard.set(tunnelDeviceIP, forKey: "LocSPBuiltInTunnelDeviceIP")
         UserDefaults.standard.set(tunnelFakeIP, forKey: "LocSPBuiltInTunnelFakeIP")
@@ -363,7 +501,13 @@ final class BuiltInVPNManager: ObservableObject {
         if let neErr = error as? NEVPNError {
             switch neErr.code {
             case .configurationReadWriteFailed:
-                return "Impossibile salvare il profilo VPN: l'entitlement NetworkExtension (packet-tunnel-provider) non è autorizzato dal profilo di firma (Apple ID gratuito). Usa la modalità WireGuard + EMProxy."
+                let profileHint: String
+                if signingAudit.hasAppProfileFile && !signingAudit.isAuthorizedForPacketTunnel {
+                    profileHint = " Profilo rilevato: Team \(signingAudit.appTeamId ?? "?") • App NE=\(signingAudit.appProfileNetworkExtensionValues) • AppEx NE=\(signingAudit.extensionProfileNetworkExtensionValues)."
+                } else {
+                    profileHint = ""
+                }
+                return "Permesso NetworkExtension negato (NEVPNError #5): il provisioning profile non autorizza 'packet-tunnel-provider' (non supportato da Apple ID gratuiti).\(profileHint) Firma con account Apple Developer a pagamento (o TrollStore), oppure usa WireGuard + EMProxy."
             case .configurationInvalid:
                 return "Configurazione VPN non valida o permesso VPN negato. Riprova o usa WireGuard + EMProxy."
             default:

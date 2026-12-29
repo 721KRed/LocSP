@@ -114,6 +114,8 @@ jobs:
             -destination "generic/platform=iOS" \
             -derivedDataPath build/DerivedData \
             -archivePath build/LocSP.xcarchive \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/xcodebuild.log || {
@@ -179,3 +181,85 @@ jobs:
         with:
           name: LocSP-IPA-FreeAppleID
           path: LocSP-FreeAppleID-unsigned.ipa
+
+      - name: Sign Full IPA with Apple Developer Certificate (optional, when Secrets are configured)
+        id: signed-build
+        if: ${{ secrets.APPLE_CERT_P12_BASE64 != '' && secrets.APP_PROVISIONING_PROFILE_BASE64 != '' && secrets.TUNNEL_PROVISIONING_PROFILE_BASE64 != '' && secrets.DEVELOPMENT_TEAM != '' }}
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APP_PROVISIONING_PROFILE_BASE64: ${{ secrets.APP_PROVISIONING_PROFILE_BASE64 }}
+          TUNNEL_PROVISIONING_PROFILE_BASE64: ${{ secrets.TUNNEL_PROVISIONING_PROFILE_BASE64 }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/locsp-signing.keychain-db"
+          KEYCHAIN_PASS="locsp-ci-keychain"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/1\)/{print $2; exit}')
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "ERRORE: nessuna identità di firma valida trovata nel certificato .p12!"
+            exit 1
+          fi
+          echo "Identità di firma rilevata: $SIGN_IDENTITY"
+
+          echo "$APP_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          echo "$TUNNEL_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/tunnel.mobileprovision"
+
+          security cms -D -i "$RUNNER_TEMP/app.mobileprovision" > "$RUNNER_TEMP/app_profile.plist"
+          security cms -D -i "$RUNNER_TEMP/tunnel.mobileprovision" > "$RUNNER_TEMP/tunnel_profile.plist"
+
+          for prof in app_profile.plist tunnel_profile.plist; do
+            if ! grep -q "packet-tunnel-provider" "$RUNNER_TEMP/$prof"; then
+              echo "ERRORE: $prof non autorizza l'entitlement 'packet-tunnel-provider'!"
+              exit 1
+            fi
+          done
+
+          rm -rf Payload LocSP-signed.ipa
+          mkdir -p Payload
+          cp -R "build/LocSP.xcarchive/Products/Applications/LocSP.app" Payload/
+
+          if [ -n "${APP_BUNDLE_ID:-}" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${APP_BUNDLE_ID}" Payload/LocSP.app/Info.plist
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${APP_BUNDLE_ID}.LocSPTunnel" Payload/LocSP.app/PlugIns/LocSPTunnel.appex/Info.plist
+          fi
+
+          cp "$RUNNER_TEMP/app.mobileprovision" Payload/LocSP.app/embedded.mobileprovision
+          cp "$RUNNER_TEMP/tunnel.mobileprovision" Payload/LocSP.app/PlugIns/LocSPTunnel.appex/embedded.mobileprovision
+
+          # Extract exact authorized entitlements from each provisioning profile and sign inner-to-outer
+          /usr/libexec/PlistBuddy -x -c "Print :Entitlements" "$RUNNER_TEMP/tunnel_profile.plist" > "$RUNNER_TEMP/tunnel_ent.plist"
+          /usr/libexec/PlistBuddy -x -c "Print :Entitlements" "$RUNNER_TEMP/app_profile.plist" > "$RUNNER_TEMP/app_ent.plist"
+
+          if [ -d Payload/LocSP.app/Frameworks ]; then
+            for fw in Payload/LocSP.app/Frameworks/*; do
+              [ -e "$fw" ] && codesign --force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" "$fw"
+            done
+          fi
+          codesign --force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" --entitlements "$RUNNER_TEMP/tunnel_ent.plist" Payload/LocSP.app/PlugIns/LocSPTunnel.appex
+          codesign --force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" --entitlements "$RUNNER_TEMP/app_ent.plist" Payload/LocSP.app
+
+          codesign --verify --deep --strict --verbose=2 Payload/LocSP.app
+          codesign -d --entitlements :- Payload/LocSP.app | grep -q "packet-tunnel-provider"
+          codesign -d --entitlements :- Payload/LocSP.app/PlugIns/LocSPTunnel.appex | grep -q "packet-tunnel-provider"
+          echo "Verifica firma + entitlement packet-tunnel-provider superata su App e AppEx!"
+
+          zip -r LocSP-signed.ipa Payload
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed IPA Artifact (with Authorized Built-In Tunnel)
+        if: steps.signed-build.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocSP-IPA-Signed
+          path: LocSP-signed.ipa

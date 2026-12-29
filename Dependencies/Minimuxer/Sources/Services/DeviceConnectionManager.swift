@@ -136,6 +136,24 @@ actor DeviceConnectionManager {
                     debugLog("[minimuxer] [iface] live RSD tunnel active on \(candidateTunnels.map(\.name).joined(separator: ",")) — preserving current tunnel endpoint across network change")
                     return false
                 }
+                if gateway.hasActiveTunnel && candidateTunnels.isEmpty {
+                    debugLog("[minimuxer] [iface] VPN utun interface disappeared while tunnel was active — forcing clean endpoint teardown")
+                    vpnIface = nil
+                    reportedPeerIp = nil
+                    derivedPeerIp = nil
+                    derivedPeerSubnetMask = nil
+                    isDerivedPeerIpReachable = false
+                    isOverridePeerIpReachable = false
+                    fallbackEndpointIp = nil
+                    isFallbackEndpointReachable = false
+                    connectionConfigCache?.setTunnelIfaceIp(nil)
+                    connectionConfigCache?.setTunnelIfaceSubnetMask(nil)
+                    connectionConfigCache?.setTunnelPeerIp(nil)
+                    connectionConfigCache?.setTunnelPeerSubnetMask(nil)
+                    connectionConfigCache?.setTunnelPeerReachable(false)
+                    connectionConfigCache?.setOverrideTunnelPeerReachable(false)
+                    return true
+                }
                 
                 let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
                 vpnIface = resolvedTunnel

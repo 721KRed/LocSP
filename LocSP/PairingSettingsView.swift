@@ -12,9 +12,9 @@ struct PairingSettingsView: View {
     @State private var draftOverrideIP = ""
     @State private var draftRemoteIP = "10.7.0.2"
     @State private var draftRemotePairingPort = ""
-    @State private var draftBuiltInDeviceIP = "10.7.0.0"
+    @State private var draftBuiltInDeviceIP = "10.7.0.2"
     @State private var draftBuiltInFakeIP = "10.7.0.1"
-    @State private var draftBuiltInMask = "255.255.255.0"
+    @State private var draftBuiltInMask = "255.255.255.255"
     @State private var showBuiltInAdvancedIPs = false
     @State private var showDeleteConfirm = false
     @State private var showClearLogsConfirm = false
@@ -429,14 +429,34 @@ struct PairingSettingsView: View {
         }
 
         if locationManager.builtInVPN.isTunnelExtensionEmbedded {
+            let audit = locationManager.builtInVPN.signingAudit
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: audit.isAuthorizedForPacketTunnel || !audit.hasAppProfileFile ? "checkmark.seal.fill" : "exclamationmark.shield.fill")
+                        .foregroundColor(audit.isAuthorizedForPacketTunnel || !audit.hasAppProfileFile ? .green : .orange)
+                        .font(.caption)
+                    Text(audit.isAuthorizedForPacketTunnel
+                         ? "Profilo firmato con packet-tunnel-provider OK"
+                         : (!audit.hasAppProfileFile
+                            ? "Build senza profilo mobileprovision (TrollStore)"
+                            : "Profilo di firma privo di packet-tunnel-provider"))
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                }
+                Text("App: \(audit.appBundleId)\nAppEx: \(audit.extensionBundleId)\nTeam: \(audit.appTeamId ?? "-") • App NE: \(audit.appProfileNetworkExtensionValues.isEmpty ? "nessuno" : audit.appProfileNetworkExtensionValues.joined(separator: ","))")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 2)
+
             DisclosureGroup("Impostazioni IP Tunnel Integrato", isExpanded: $showBuiltInAdvancedIPs) {
-                TextField("Device IP (default 10.7.0.0)", text: $draftBuiltInDeviceIP)
+                TextField("Device IP (default 10.7.0.2)", text: $draftBuiltInDeviceIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
                 TextField("Peer IP (default 10.7.0.1)", text: $draftBuiltInFakeIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
-                TextField("Subnet Mask (default 255.255.255.0)", text: $draftBuiltInMask)
+                TextField("Subnet Mask (default 255.255.255.255)", text: $draftBuiltInMask)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
 
@@ -496,6 +516,19 @@ struct PairingSettingsView: View {
             ShareLink(item: wgURL) {
                 Label("Esporta Config WireGuard (LocSP_WireGuard.conf)", systemImage: "square.and.arrow.up")
             }
+        }
+
+        if locationManager.isLegacyWireGuardSubnetDetected {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Profilo WireGuard precedente rilevato (/24)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.orange)
+                Text("Il tunnel WireGuard usa ancora Address 10.7.0.10/24. Riesporta LocSP_WireGuard.conf (aggiornato a 10.7.0.10/32 point-to-point) e reimportalo nell'app WireGuard per migliorare la stabilità nei cambi rete.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 2)
         }
 
         VStack(alignment: .leading, spacing: 4) {
