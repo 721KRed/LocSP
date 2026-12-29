@@ -23,8 +23,8 @@ enum PreferredPairingProtocol: String, CaseIterable, Identifiable {
 }
 
 enum LocSPTunnelMode: String, CaseIterable, Identifiable {
-    case builtInVPN = "builtInVPN"
     case wireGuardEMProxy = "wireGuardEMProxy"
+    case clashMiLoopback = "clashMiLoopback"
     case externalLocalVPN = "externalLocalVPN"
     case remoteServer = "remoteServer"
 
@@ -32,17 +32,17 @@ enum LocSPTunnelMode: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .builtInVPN: return "Tunnel Integrato LocSP"
-        case .wireGuardEMProxy: return "WireGuard + EMProxy"
-        case .externalLocalVPN: return "VPN Esterna (LocalDevVPN / StosVPN)"
+        case .wireGuardEMProxy: return "WireGuard + EMProxy (SideStore)"
+        case .clashMiLoopback: return "Clash Mi Loopback (StikDebug)"
+        case .externalLocalVPN: return "VPN Esterna (StosVPN / LocalDevVPN)"
         case .remoteServer: return "Server Remoto"
         }
     }
 
     var shortName: String {
         switch self {
-        case .builtInVPN: return "Tunnel LocSP"
-        case .wireGuardEMProxy: return "WireGuard + EMProxy"
+        case .wireGuardEMProxy: return "WireGuard"
+        case .clashMiLoopback: return "Clash Mi"
         case .externalLocalVPN: return "VPN Esterna"
         case .remoteServer: return "Server Remoto"
         }
@@ -51,7 +51,7 @@ enum LocSPTunnelMode: String, CaseIterable, Identifiable {
     var minimuxerMode: DeviceConnectionMode {
         switch self {
         case .remoteServer: return .remoteServer
-        case .builtInVPN, .wireGuardEMProxy, .externalLocalVPN: return .localVPN
+        case .wireGuardEMProxy, .clashMiLoopback, .externalLocalVPN: return .localVPN
         }
     }
 }
@@ -90,7 +90,6 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
     var tunnelMode: LocSPTunnelMode
     var mode: DeviceConnectionMode
     var overridePeerIp: String
-    var builtInFakeIp: String
     var remoteServerIp: String
     var customRemotePairingPort: UInt16
     var tunnelIfaceIp: String?
@@ -110,16 +109,19 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         let savedTunnelMode = UserDefaults.standard.string(forKey: "LocSPTunnelMode")
         if let raw = savedTunnelMode, let parsed = LocSPTunnelMode(rawValue: raw) {
             self.tunnelMode = parsed
+        } else if savedTunnelMode == "builtInVPN" {
+            // Migrate legacy built-in NetworkExtension preference to zero-entitlement WireGuard + EMProxy
+            self.tunnelMode = .wireGuardEMProxy
+            UserDefaults.standard.set(LocSPTunnelMode.wireGuardEMProxy.rawValue, forKey: "LocSPTunnelMode")
         } else if UserDefaults.standard.bool(forKey: "LocSPEMProxyEnabled") {
             self.tunnelMode = .wireGuardEMProxy
         } else if UserDefaults.standard.string(forKey: "LocSPConnectionMode") == DeviceConnectionMode.remoteServer.rawValue {
             self.tunnelMode = .remoteServer
         } else {
-            self.tunnelMode = .builtInVPN
+            self.tunnelMode = .wireGuardEMProxy
         }
         self.mode = self.tunnelMode.minimuxerMode
         self.overridePeerIp = UserDefaults.standard.string(forKey: "TunnelOverridePeerIp") ?? ""
-        self.builtInFakeIp = UserDefaults.standard.string(forKey: "LocSPBuiltInTunnelFakeIP") ?? "10.7.0.1"
         self.remoteServerIp = UserDefaults.standard.string(forKey: "RemoteServerIp") ?? "10.7.0.2"
         let savedPort = UserDefaults.standard.integer(forKey: "RemotePairingPort")
         self.customRemotePairingPort = (savedPort > 0 && savedPort <= Int(UInt16.max)) ? UInt16(savedPort) : 0
@@ -128,7 +130,6 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
     func updateConfig(
         tunnelMode: LocSPTunnelMode,
         overridePeerIp: String,
-        builtInFakeIp: String,
         remoteServerIp: String,
         customRemotePairingPort: UInt16
     ) {
@@ -136,7 +137,6 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             self.tunnelMode = tunnelMode
             self.mode = tunnelMode.minimuxerMode
             self.overridePeerIp = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.builtInFakeIp = builtInFakeIp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "10.7.0.1" : builtInFakeIp.trimmingCharacters(in: .whitespacesAndNewlines)
             self.remoteServerIp = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
             self.customRemotePairingPort = customRemotePairingPort
             self.lastBonjourLookupAt = .distantPast
@@ -154,12 +154,9 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         let manual = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manual.isEmpty { return manual }
         switch tunnelMode {
-        case .wireGuardEMProxy:
-            // WireGuard + EMProxy (LocSP_WireGuard.conf) always reflects peer 10.7.0.1
-            return "10.7.0.1"
-        case .builtInVPN:
-            // Embedded LocSPTunnel reflects configured fake/peer IP (default 10.7.0.1)
-            return builtInFakeIp
+        case .wireGuardEMProxy, .clashMiLoopback:
+            // Both SideStore WireGuard + EMProxy and StikDebug Clash Mi loopback reflect peer 10.7.0.1
+            return TunnelProfileExporter.defaultLoopbackPeerIP
         case .externalLocalVPN, .remoteServer:
             return ""
         }
@@ -254,7 +251,7 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             } else {
                 let eff = effectiveOverridePeerIpLocked()
                 if !eff.isEmpty { hosts.append(eff) }
-                if tunnelMode != .wireGuardEMProxy {
+                if tunnelMode != .wireGuardEMProxy && tunnelMode != .clashMiLoopback {
                     if let tp = tunnelPeerIp, !tp.isEmpty, !hosts.contains(tp) { hosts.append(tp) }
                     for defHost in ["10.7.0.1", "10.7.0.2"] where !hosts.contains(defHost) {
                         hosts.append(defHost)
@@ -441,13 +438,11 @@ final class LocationManager: ObservableObject {
     @Published var isDownloadingDDI = false
     @Published var isCellularOnlyWithoutWifi = false
 
-    // Embedded LocalDevVPN-equivalent tunnel manager (LocSPTunnel.appex)
-    let builtInVPN = BuiltInVPNManager()
-
-    // SideStore EMProxy (WireGuard local server on 127.0.0.1:51820)
+    // Zero-entitlement loopback backends (SideStore WireGuard+EMProxy & StikDebug Clash Mi Loopback)
     @Published var isEMProxyEnabled = false
     @Published var isEMProxyRunning = false
     @Published var isWireGuardEMProxyLoopbackVerified = false
+    @Published var isClashMiLoopbackVerified = false
     @Published var isLegacyWireGuardSubnetDetected = false
 
     // Error log tracking
@@ -489,14 +484,12 @@ final class LocationManager: ObservableObject {
     private var hasBoundConfig = false
     private var isRefreshingConnection = false
     private var pendingNetworkRefresh = false
-    private var userStoppedBuiltInVPN = false
     private var startedPairingProtocol: PairingProtocol = .unknown
     private var lastNetworkFingerprint: String = ""
     private var lastFailedRefreshAt: Date = .distantPast
     private var lastFailedRefreshFingerprint: String = ""
     private var statusCancellable: AnyCancellable?
     private var pathCancellable: AnyCancellable?
-    private var builtInVPNCancellable: AnyCancellable?
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private var autoReconnectTask: Task<Void, Never>?
     private var liveTunnelVerifyTask: Task<Void, Never>?
@@ -527,22 +520,7 @@ final class LocationManager: ObservableObject {
         self.preferredProtocol = PreferredPairingProtocol(rawValue: savedPref ?? "") ?? .auto
 
         let settings = bindingState.currentSettings()
-        let initialTunnelMode: LocSPTunnelMode
-        if UserDefaults.standard.string(forKey: "LocSPTunnelMode") == nil,
-           settings.tunnelMode == .builtInVPN,
-           !builtInVPN.isTunnelExtensionEmbedded {
-            // Build without embedded LocSPTunnel.appex (e.g. Free Apple ID build): default to WireGuard + EMProxy
-            initialTunnelMode = .wireGuardEMProxy
-            bindingState.updateConfig(
-                tunnelMode: .wireGuardEMProxy,
-                overridePeerIp: settings.overridePeerIp,
-                builtInFakeIp: builtInVPN.tunnelFakeIP,
-                remoteServerIp: settings.remoteServerIp,
-                customRemotePairingPort: settings.customRemotePairingPort
-            )
-        } else {
-            initialTunnelMode = settings.tunnelMode
-        }
+        let initialTunnelMode = settings.tunnelMode
 
         self.tunnelMode = initialTunnelMode
         self.connectionMode = initialTunnelMode.minimuxerMode
@@ -566,20 +544,6 @@ final class LocationManager: ObservableObject {
             lastErrorLogURL = LocSPLogger.shared.latestErrorLogURL
         }
 
-        builtInVPNCancellable = builtInVPN.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        builtInVPN.onStatusChanged = { [weak self] newStatus in
-            guard let self else { return }
-            self.updateNetworkTransportLabel()
-            if case .connected = newStatus, self.hasAnyPairingFile {
-                Task {
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    await self.refreshConnectionStatus()
-                }
-            }
-        }
-
         observeMinimuxerStatus()
         observeAppLifecycle()
 
@@ -588,7 +552,7 @@ final class LocationManager: ObservableObject {
                 if self.tunnelMode == .wireGuardEMProxy {
                     await self.restartEMProxyAndHandshake(triggerHandshake: Minimuxer.shared.network.isUTunAvailable)
                 }
-                await self.refreshConnectionStatus(autoStartTunnel: false)
+                await self.refreshConnectionStatus()
             }
         } else {
             if isEMProxyEnabled {
@@ -597,7 +561,7 @@ final class LocationManager: ObservableObject {
                 }
             }
             connectionHealth = .noPairing
-            statusMessage = "Importa un file di pairing di SideStore (o usa il Pairing Wireless) e attiva il Tunnel."
+            statusMessage = "Importa un file di pairing di SideStore (o usa il Pairing Wireless) e attiva WireGuard o Clash Mi."
         }
     }
 
@@ -628,11 +592,11 @@ final class LocationManager: ObservableObject {
                         LocSPLogger.shared.log(.info, category: "EMProxy", "Ritorno in primo piano: riavvio EMProxy (utun=\(hasUTun)) e handshake WireGuard su \(self.bindingState.effectivePeerForHandshake())...")
                         await self.restartEMProxyAndHandshake(triggerHandshake: hasUTun)
                         if self.hasAnyPairingFile {
-                            await self.refreshConnectionStatus(autoStartTunnel: false)
+                            await self.refreshConnectionStatus()
                         }
                     }
                 } else if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isRefreshingConnection {
-                    await self.refreshConnectionStatus(autoStartTunnel: false)
+                    await self.refreshConnectionStatus()
                 }
             }
         }
@@ -662,6 +626,7 @@ final class LocationManager: ObservableObject {
         isDDIMounted = false
         if !keepEMProxy {
             isWireGuardEMProxyLoopbackVerified = false
+            isClashMiLoopbackVerified = false
         }
     }
 
@@ -699,6 +664,7 @@ final class LocationManager: ObservableObject {
                             }
                         } else {
                             self.isWireGuardEMProxyLoopbackVerified = false
+                            self.isClashMiLoopbackVerified = false
                         }
                         return
                     }
@@ -738,7 +704,7 @@ final class LocationManager: ObservableObject {
                                     await self.restartEMProxyAndHandshake(triggerHandshake: Minimuxer.shared.network.isUTunAvailable)
                                 }
                                 if self.hasAnyPairingFile {
-                                    await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
+                                    await self.refreshConnectionStatus(isAutomaticRetry: true)
                                 }
                             }
                         }
@@ -772,7 +738,7 @@ final class LocationManager: ObservableObject {
                             if self.isRefreshingConnection {
                                 self.pendingNetworkRefresh = true
                             } else {
-                                await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
+                                await self.refreshConnectionStatus(isAutomaticRetry: true)
                             }
                         }
                     }
@@ -839,7 +805,7 @@ final class LocationManager: ObservableObject {
                         await self.restartEMProxyAndHandshake(triggerHandshake: true)
                     }
                     if self.hasAnyPairingFile {
-                        await self.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
+                        await self.refreshConnectionStatus(isAutomaticRetry: true)
                     }
                     break
                 }
@@ -869,12 +835,12 @@ final class LocationManager: ObservableObject {
         let activeVpnName: String
         let missingVpnHint: String
         switch tunnelMode {
-        case .builtInVPN:
-            activeVpnName = builtInVPN.status.isConnected ? "Tunnel LocSP" : "VPN"
-            missingVpnHint = "Tunnel LocSP off"
         case .wireGuardEMProxy:
             activeVpnName = "WireGuard"
             missingVpnHint = "WireGuard off"
+        case .clashMiLoopback:
+            activeVpnName = "Clash Mi"
+            missingVpnHint = "Clash Mi off"
         case .externalLocalVPN:
             activeVpnName = "VPN"
             missingVpnHint = "VPN off"
@@ -931,62 +897,7 @@ final class LocationManager: ObservableObject {
         }
     }
 
-    // MARK: - Built-In Tunnel & SideStore EMProxy (WireGuard Local Server)
-
-    func connectBuiltInTunnel() {
-        userStoppedBuiltInVPN = false
-        Task {
-            let ok = await builtInVPN.startTunnel()
-            updateNetworkTransportLabel()
-            if ok && hasAnyPairingFile {
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                await refreshConnectionStatus(autoStartTunnel: false)
-            } else if !ok, let err = builtInVPN.lastError {
-                statusMessage = err
-            }
-        }
-    }
-
-    func disconnectBuiltInTunnel() {
-        userStoppedBuiltInVPN = true
-        builtInVPN.stopTunnel()
-        updateNetworkTransportLabel()
-    }
-
-    func toggleBuiltInTunnel() {
-        if builtInVPN.status.isConnected || builtInVPN.status.isBusy {
-            disconnectBuiltInTunnel()
-        } else {
-            connectBuiltInTunnel()
-        }
-    }
-
-    func updateBuiltInTunnelIPs(deviceIP: String, fakeIP: String, subnetMask: String) {
-        builtInVPN.updateIPSettings(deviceIP: deviceIP, fakeIP: fakeIP, subnetMask: subnetMask)
-        bindingState.updateConfig(
-            tunnelMode: tunnelMode,
-            overridePeerIp: overridePeerIp,
-            builtInFakeIp: builtInVPN.tunnelFakeIP,
-            remoteServerIp: remoteServerIp,
-            customRemotePairingPort: customRemotePairingPort
-        )
-        Task {
-            await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
-            if hasAnyPairingFile && builtInVPN.status.isConnected {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                await refreshConnectionStatus(autoStartTunnel: false)
-            }
-        }
-    }
-
-    func switchToWireGuardEMProxy() {
-        saveConnectionSettings(
-            tunnelMode: .wireGuardEMProxy,
-            overridePeerIp: overridePeerIp,
-            remoteServerIp: remoteServerIp,
-            customRemotePairingPort: customRemotePairingPort
-        )
-    }
+    // MARK: - Zero-Entitlement Loopback Tunnels (SideStore WireGuard+EMProxy & StikDebug Clash Mi)
 
     func restartEMProxyAndHandshake(triggerHandshake: Bool) async {
         guard tunnelMode == .wireGuardEMProxy || isEMProxyEnabled else { return }
@@ -1026,7 +937,7 @@ final class LocationManager: ObservableObject {
             statusMessage = "Riavvio EMProxy (127.0.0.1:51820) e handshake WireGuard..."
             await restartEMProxyAndHandshake(triggerHandshake: true)
             if hasAnyPairingFile {
-                await refreshConnectionStatus(autoStartTunnel: false)
+                await refreshConnectionStatus()
             } else {
                 statusMessage = isEMProxyRunning
                     ? "EMProxy attivo su 127.0.0.1:51820. Importa un file di pairing e attiva WireGuard."
@@ -1036,22 +947,14 @@ final class LocationManager: ObservableObject {
     }
 
     func exportWireGuardConfigFile() -> URL {
-        // Standard SideStore EMProxy WireGuard config (matches EMProxy.xcframework hardcoded keys)
-        let config = """
-        [Interface]
-        PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
-        Address = 10.7.0.10/32
+        TunnelProfileExporter.exportWireGuardConfig(in: documentsURL)
+    }
 
-        [Peer]
-        PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
-        AllowedIPs = 10.7.0.1/32
-        Endpoint = 127.0.0.1:51820
-        PersistentKeepalive = 25
-        """
-        let url = documentsURL.appendingPathComponent("LocSP_WireGuard.conf")
-        try? Data(config.utf8).write(to: url, options: .atomic)
-        LocSPLogger.shared.log(.info, category: "EMProxy", "Esportato file configurazione WireGuard: \(url.lastPathComponent)")
-        return url
+    func exportClashMiConfigFile() -> URL {
+        TunnelProfileExporter.exportClashMiLoopbackConfig(
+            in: documentsURL,
+            loopbackIP: bindingState.effectivePeerForHandshake()
+        )
     }
 
     private func reloadPairingFilePresence() {
@@ -1110,7 +1013,6 @@ final class LocationManager: ObservableObject {
 
         addHost(overridePeerIp)
         addHost(bindingState.effectivePeerForHandshake())
-        addHost(builtInVPN.tunnelFakeIP)
         addHost(bindingState.diagnosticState().tunnelPeerIp)
         addHost("10.7.0.1")
         addHost("10.7.0.2")
@@ -1179,11 +1081,8 @@ final class LocationManager: ObservableObject {
         var mergedExtra = extra
         mergedExtra["TunnelMode"] = tunnelMode.rawValue
         mergedExtra["EffectivePeerIp"] = bindingState.effectivePeerForHandshake()
-        mergedExtra["BuiltInVPNStatus"] = builtInVPN.status.displayTitle
-        mergedExtra["BuiltInExtensionEmbedded"] = "\(builtInVPN.isTunnelExtensionEmbedded) (\(builtInVPN.resolvedExtensionBundleId))"
-        mergedExtra["BuiltInSigningAudit"] = builtInVPN.signingAudit.summary
-        mergedExtra["BuiltInTunnelIPs"] = "device=\(builtInVPN.tunnelDeviceIP), peer=\(builtInVPN.tunnelFakeIP), mask=\(builtInVPN.tunnelSubnetMask)"
         mergedExtra["WireGuardLoopbackVerified"] = "\(isWireGuardEMProxyLoopbackVerified)"
+        mergedExtra["ClashMiLoopbackVerified"] = "\(isClashMiLoopbackVerified)"
         mergedExtra["WireGuardLegacySubnet24"] = "\(isLegacyWireGuardSubnetDetected)"
         mergedExtra["CustomRemotePairingPort"] = customRemotePairingPort > 0 ? "\(customRemotePairingPort)" : "auto (Bonjour)"
         mergedExtra["LiveTunnelActive"] = "\(Minimuxer.shared.hasActiveTunnel)"
@@ -1382,14 +1281,14 @@ final class LocationManager: ObservableObject {
         self.overridePeerIp = overridePeerIp.trimmingCharacters(in: .whitespacesAndNewlines)
         self.remoteServerIp = remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines)
         self.customRemotePairingPort = customRemotePairingPort
-        if tunnelMode == .builtInVPN {
-            self.userStoppedBuiltInVPN = false
+        if modeChanged {
+            self.isWireGuardEMProxyLoopbackVerified = false
+            self.isClashMiLoopbackVerified = false
         }
 
         bindingState.updateConfig(
             tunnelMode: tunnelMode,
             overridePeerIp: self.overridePeerIp,
-            builtInFakeIp: builtInVPN.tunnelFakeIP,
             remoteServerIp: self.remoteServerIp,
             customRemotePairingPort: customRemotePairingPort
         )
@@ -1413,25 +1312,17 @@ final class LocationManager: ObservableObject {
             }
 
             if tunnelMode == .wireGuardEMProxy {
-                if self.builtInVPN.status.isConnected || self.builtInVPN.status.isBusy {
-                    self.builtInVPN.stopTunnel()
-                }
                 await self.restartEMProxyAndHandshake(triggerHandshake: Minimuxer.shared.network.isUTunAvailable)
-            } else {
-                if self.isEMProxyRunning {
-                    try? await Minimuxer.shared.emproxy.stop()
-                    self.isEMProxyRunning = false
-                    self.isWireGuardEMProxyLoopbackVerified = false
-                    LocSPLogger.shared.log(.info, category: "EMProxy", "EMProxy fermato (modalità cambiata in \(tunnelMode.rawValue))")
-                }
-                if tunnelMode != .builtInVPN && (self.builtInVPN.status.isConnected || self.builtInVPN.status.isBusy) {
-                    self.builtInVPN.stopTunnel()
-                }
+            } else if self.isEMProxyRunning {
+                try? await Minimuxer.shared.emproxy.stop()
+                self.isEMProxyRunning = false
+                self.isWireGuardEMProxyLoopbackVerified = false
+                LocSPLogger.shared.log(.info, category: "EMProxy", "EMProxy fermato (modalità cambiata in \(tunnelMode.rawValue))")
             }
 
             await Minimuxer.shared.core.bindConnectionConfig(bindingState.makeBinding())
             if self.hasAnyPairingFile {
-                await self.refreshConnectionStatus(autoStartTunnel: tunnelMode == .builtInVPN)
+                await self.refreshConnectionStatus()
             } else {
                 self.updateNetworkTransportLabel()
             }
@@ -1630,25 +1521,12 @@ final class LocationManager: ObservableObject {
         throw lastErrorObj
     }
 
-    private func ensureMinimuxerReady(autoStartTunnel: Bool = false) async throws {
+    private func ensureMinimuxerReady() async throws {
         updateNetworkTransportLabel()
 
         let candidates = candidatePairingFiles()
         guard !candidates.isEmpty else {
             throw LocSPError.invalidPairingFile("Nessun file di pairing disponibile per il protocollo selezionato (\(preferredProtocol.displayName)).")
-        }
-
-        // Auto-start embedded LocSPTunnel when explicitly requested and not manually disconnected
-        if tunnelMode == .builtInVPN,
-           autoStartTunnel,
-           !userStoppedBuiltInVPN,
-           builtInVPN.isTunnelExtensionEmbedded,
-           !builtInVPN.status.isConnected {
-            let started = await builtInVPN.startTunnel()
-            if started {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                updateNetworkTransportLabel()
-            }
         }
 
         // Ensure SideStore EMProxy is freshly bound and WireGuard handshake is woken up when in WireGuard + EMProxy mode.
@@ -1668,6 +1546,17 @@ final class LocationManager: ObservableObject {
             isWireGuardEMProxyLoopbackVerified = wireGuardSessionAlive
             if !wireGuardSessionAlive {
                 await restartEMProxyAndHandshake(triggerHandshake: hasUTun)
+            }
+        } else if tunnelMode == .clashMiLoopback && !Minimuxer.shared.hasActiveTunnel {
+            if Minimuxer.shared.network.isUTunAvailable {
+                let peer = bindingState.effectivePeerForHandshake()
+                let port = customRemotePairingPort > 0
+                    ? customRemotePairingPort
+                    : (bindingState.currentCachedBonjourPort() ?? activeServicePort)
+                let probe = NetworkUtils.probeTCP(ip: peer, port: port, timeoutMs: 250, quiet: true)
+                isClashMiLoopbackVerified = probe.reachable || probe.errnoCode == ECONNREFUSED
+            } else {
+                isClashMiLoopbackVerified = false
             }
         }
 
@@ -1716,7 +1605,7 @@ final class LocationManager: ObservableObject {
         throw lastError
     }
 
-    func refreshConnectionStatus(autoStartTunnel: Bool = false, isAutomaticRetry: Bool = false) async {
+    func refreshConnectionStatus(isAutomaticRetry: Bool = false) async {
         guard !isRefreshingConnection else {
             pendingNetworkRefresh = true
             return
@@ -1729,7 +1618,7 @@ final class LocationManager: ObservableObject {
                 pendingNetworkRefresh = false
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 250_000_000)
-                    await self?.refreshConnectionStatus(autoStartTunnel: false, isAutomaticRetry: true)
+                    await self?.refreshConnectionStatus(isAutomaticRetry: true)
                 }
             }
         }
@@ -1748,7 +1637,7 @@ final class LocationManager: ObservableObject {
             connectionHealth = .checking
         }
         do {
-            try await ensureMinimuxerReady(autoStartTunnel: autoStartTunnel)
+            try await ensureMinimuxerReady()
             startTunnelKeepAlive()
             lastFailedRefreshFingerprint = ""
             let mounted = (try? await Minimuxer.shared.core.isDDIMounted()) ?? false
@@ -1813,7 +1702,7 @@ final class LocationManager: ObservableObject {
                 }
 
                 self.statusMessage = "Verifica tunnel Minimuxer..."
-                try await ensureMinimuxerReady(autoStartTunnel: true)
+                try await ensureMinimuxerReady()
                 self.startTunnelKeepAlive()
 
                 if (try? await Minimuxer.shared.core.isDDIMounted()) == true {
@@ -1864,7 +1753,7 @@ final class LocationManager: ObservableObject {
         singlePointTask = Task {
             defer { self.isBusy = false }
             do {
-                try await ensureMinimuxerReady(autoStartTunnel: true)
+                try await ensureMinimuxerReady()
                 try Task.checkCancellation()
                 try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
                 self.isDDIMounted = true
@@ -1903,7 +1792,7 @@ final class LocationManager: ObservableObject {
         singlePointTask = Task {
             defer { self.isBusy = false }
             do {
-                try await ensureMinimuxerReady(autoStartTunnel: true)
+                try await ensureMinimuxerReady()
                 try Task.checkCancellation()
                 try await Minimuxer.shared.core.setSimulatedLocation(latitude: lat, longitude: lon)
                 self.isDDIMounted = true
@@ -1949,7 +1838,7 @@ final class LocationManager: ObservableObject {
 
         walkTask = Task {
             do {
-                try await ensureMinimuxerReady(autoStartTunnel: true)
+                try await ensureMinimuxerReady()
                 try Task.checkCancellation()
             } catch is CancellationError {
                 self.isBusy = false
@@ -2044,7 +1933,7 @@ final class LocationManager: ObservableObject {
             defer { self.isBusy = false }
             do {
                 if hasAnyPairingFile {
-                    try await ensureMinimuxerReady(autoStartTunnel: true)
+                    try await ensureMinimuxerReady()
                     try await Minimuxer.shared.core.clearSimulatedLocation()
                 }
                 self.isSimulating = false
@@ -2080,18 +1969,12 @@ final class LocationManager: ObservableObject {
 
         let modeHint: String
         switch tunnelMode {
-        case .builtInVPN:
-            if !builtInVPN.isTunnelExtensionEmbedded {
-                modeHint = " Questa build (Free Apple ID) non include l'estensione LocSPTunnel: passa a 'WireGuard + EMProxy' in Impostazioni Pairing."
-            } else if let vpnErr = builtInVPN.lastError {
-                modeHint = " \(vpnErr)"
-            } else {
-                modeHint = " Attiva 'Tunnel Integrato LocSP' in Impostazioni Pairing (Device \(builtInVPN.tunnelDeviceIP) / Peer \(builtInVPN.tunnelFakeIP)).\(airplaneHint)"
-            }
         case .wireGuardEMProxy:
             modeHint = " Verifica che nell'app WireGuard sia attivo il profilo LocSP_WireGuard.conf (Endpoint 127.0.0.1:51820, AllowedIPs 10.7.0.1/32), poi torna in LocSP e premi 'Riavvia EMProxy e Handshake'.\(airplaneHint)"
+        case .clashMiLoopback:
+            modeHint = " Verifica che nell'app Clash Mi sia importato e avviato il profilo LocSP_ClashMi_loopback.yaml (loopback-address: \(bindingState.effectivePeerForHandshake())).\(airplaneHint)"
         case .externalLocalVPN:
-            modeHint = " Verifica che la VPN esterna (LocalDevVPN / StosVPN) sia connessa con Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (Override Peer IP vuoto qui).\(airplaneHint)"
+            modeHint = " Verifica che la VPN esterna (StosVPN / LocalDevVPN) sia connessa con Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 (Override Peer IP vuoto qui).\(airplaneHint)"
         case .remoteServer:
             modeHint = " Verifica che l'IP del Server Remoto (\(remoteServerIp)) sia raggiungibile sulla porta \(activeServicePort)."
         }
@@ -2099,15 +1982,12 @@ final class LocationManager: ObservableObject {
         switch error {
         case .noVPN:
             switch tunnelMode {
-            case .builtInVPN:
-                if !builtInVPN.isTunnelExtensionEmbedded {
-                    return "Tunnel Integrato non disponibile in questa build senza AppEx. Passa alla modalità 'WireGuard + EMProxy' in Impostazioni Pairing."
-                }
-                return "Il Tunnel Integrato LocSP non è attivo. Premilo per connetterlo oppure passa a WireGuard + EMProxy."
             case .wireGuardEMProxy:
                 return "Profilo WireGuard non attivo. Apri l'app WireGuard, attiva 'LocSP_WireGuard.conf' (Endpoint 127.0.0.1:51820) e torna su LocSP."
+            case .clashMiLoopback:
+                return "Profilo Clash Mi non attivo. Apri l'app Clash Mi (App Store), attiva 'LocSP_ClashMi_loopback.yaml' e torna su LocSP."
             case .externalLocalVPN:
-                return "Nessuna VPN locale rilevata. Attiva LocalDevVPN / StosVPN oppure passa al Tunnel Integrato o a WireGuard + EMProxy."
+                return "Nessuna VPN locale rilevata. Attiva StosVPN / LocalDevVPN oppure usa WireGuard + EMProxy o Clash Mi Loopback."
             case .remoteServer:
                 return "Connessione al Server Remoto non pronta."
             }
@@ -2115,10 +1995,16 @@ final class LocationManager: ObservableObject {
             if tunnelMode == .wireGuardEMProxy && isWireGuardEMProxyLoopbackVerified && onCellular {
                 return "WireGuard + EMProxy OK (10.7.0.1 risponde in 1ms)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala (il DDI si monterà automaticamente)."
             }
+            if tunnelMode == .clashMiLoopback && isClashMiLoopbackVerified && onCellular {
+                return "Clash Mi Loopback OK (\(bindingState.effectivePeerForHandshake()) risponde)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala."
+            }
             return "Tunnel VPN non raggiungibile (\(reason)).\(modeHint)"
         case .noDevice(let reason):
             if tunnelMode == .wireGuardEMProxy && isWireGuardEMProxyLoopbackVerified && onCellular {
                 return "WireGuard + EMProxy OK (10.7.0.1 risponde in 1ms)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala (il DDI si monterà automaticamente)."
+            }
+            if tunnelMode == .clashMiLoopback && isClashMiLoopbackVerified && onCellular {
+                return "Clash Mi Loopback OK (\(bindingState.effectivePeerForHandshake()) risponde)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala."
             }
             return "Daemon iOS non raggiungibile sul tunnel (\(reason)).\(modeHint)"
         case .invalidPairing(let proto, let reason):
