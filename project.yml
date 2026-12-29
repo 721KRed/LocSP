@@ -25,10 +25,10 @@ targets:
       properties:
         CFBundleDisplayName: LocSP
         CFBundleShortVersionString: "1.2"
-        CFBundleVersion: "4"
+        CFBundleVersion: "5"
         UILaunchScreen: {}
         NSLocationWhenInUseUsageDescription: "LocSP utilizza la posizione per centrare la mappa."
-        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con WireGuard/EMProxy, Clash Mi loopback e i servizi di pairing di SideStore per simulare la posizione GPS."
+        NSLocalNetworkUsageDescription: "LocSP usa la rete locale per comunicare con Clash Mi loopback e i servizi di pairing di SideStore per simulare la posizione GPS."
         NSBonjourServices:
           - "_apple-mobdev2._tcp"
           - "_remotepairing._tcp"

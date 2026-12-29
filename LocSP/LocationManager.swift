@@ -23,35 +23,40 @@ enum PreferredPairingProtocol: String, CaseIterable, Identifiable {
 }
 
 enum LocSPTunnelMode: String, CaseIterable, Identifiable {
-    case wireGuardEMProxy = "wireGuardEMProxy"
     case clashMiLoopback = "clashMiLoopback"
     case externalLocalVPN = "externalLocalVPN"
     case remoteServer = "remoteServer"
+    case wireGuardEMProxy = "wireGuardEMProxy"
+
+    /// Modes currently exposed in the UI (WireGuard + EMProxy is temporarily hidden).
+    static var visibleCases: [LocSPTunnelMode] {
+        [.clashMiLoopback, .externalLocalVPN, .remoteServer]
+    }
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .wireGuardEMProxy: return "WireGuard + EMProxy (SideStore)"
-        case .clashMiLoopback: return "Clash Mi Loopback (StikDebug)"
+        case .clashMiLoopback: return "Clash Mi Loopback"
         case .externalLocalVPN: return "VPN Esterna (StosVPN / LocalDevVPN)"
         case .remoteServer: return "Server Remoto"
+        case .wireGuardEMProxy: return "WireGuard + EMProxy"
         }
     }
 
     var shortName: String {
         switch self {
-        case .wireGuardEMProxy: return "WireGuard"
         case .clashMiLoopback: return "Clash Mi"
         case .externalLocalVPN: return "VPN Esterna"
         case .remoteServer: return "Server Remoto"
+        case .wireGuardEMProxy: return "WireGuard"
         }
     }
 
     var minimuxerMode: DeviceConnectionMode {
         switch self {
         case .remoteServer: return .remoteServer
-        case .wireGuardEMProxy, .clashMiLoopback, .externalLocalVPN: return .localVPN
+        case .clashMiLoopback, .externalLocalVPN, .wireGuardEMProxy: return .localVPN
         }
     }
 }
@@ -107,18 +112,19 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
 
     init() {
         let savedTunnelMode = UserDefaults.standard.string(forKey: "LocSPTunnelMode")
-        if let raw = savedTunnelMode, let parsed = LocSPTunnelMode(rawValue: raw) {
+        if let raw = savedTunnelMode,
+           let parsed = LocSPTunnelMode(rawValue: raw),
+           LocSPTunnelMode.visibleCases.contains(parsed) {
             self.tunnelMode = parsed
-        } else if savedTunnelMode == "builtInVPN" {
-            // Migrate legacy built-in NetworkExtension preference to zero-entitlement WireGuard + EMProxy
-            self.tunnelMode = .wireGuardEMProxy
-            UserDefaults.standard.set(LocSPTunnelMode.wireGuardEMProxy.rawValue, forKey: "LocSPTunnelMode")
-        } else if UserDefaults.standard.bool(forKey: "LocSPEMProxyEnabled") {
-            self.tunnelMode = .wireGuardEMProxy
+        } else if savedTunnelMode == "wireGuardEMProxy" || savedTunnelMode == "builtInVPN" {
+            // Migrate hidden/legacy tunnel modes cleanly to Clash Mi Loopback
+            self.tunnelMode = .clashMiLoopback
+            UserDefaults.standard.set(LocSPTunnelMode.clashMiLoopback.rawValue, forKey: "LocSPTunnelMode")
+            UserDefaults.standard.set(false, forKey: "LocSPEMProxyEnabled")
         } else if UserDefaults.standard.string(forKey: "LocSPConnectionMode") == DeviceConnectionMode.remoteServer.rawValue {
             self.tunnelMode = .remoteServer
         } else {
-            self.tunnelMode = .wireGuardEMProxy
+            self.tunnelMode = .clashMiLoopback
         }
         self.mode = self.tunnelMode.minimuxerMode
         self.overridePeerIp = UserDefaults.standard.string(forKey: "TunnelOverridePeerIp") ?? ""
@@ -561,7 +567,7 @@ final class LocationManager: ObservableObject {
                 }
             }
             connectionHealth = .noPairing
-            statusMessage = "Importa un file di pairing di SideStore (o usa il Pairing Wireless) e attiva WireGuard o Clash Mi."
+            statusMessage = "Importa un file di pairing di SideStore (o usa il Pairing Wireless) e attiva Clash Mi."
         }
     }
 
@@ -1987,7 +1993,7 @@ final class LocationManager: ObservableObject {
             case .clashMiLoopback:
                 return "Profilo Clash Mi non attivo. Apri l'app Clash Mi (App Store), attiva 'LocSP_ClashMi_loopback.yaml' e torna su LocSP."
             case .externalLocalVPN:
-                return "Nessuna VPN locale rilevata. Attiva StosVPN / LocalDevVPN oppure usa WireGuard + EMProxy o Clash Mi Loopback."
+                return "Nessuna VPN locale rilevata. Attiva StosVPN / LocalDevVPN oppure usa Clash Mi Loopback."
             case .remoteServer:
                 return "Connessione al Server Remoto non pronta."
             }

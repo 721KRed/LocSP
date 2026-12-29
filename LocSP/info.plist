@@ -13,7 +13,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.2</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSBonjourServices</key>
@@ -24,7 +24,7 @@
 		<string>_remotepairing-manual-pairing._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>LocSP usa la rete locale per comunicare con WireGuard/EMProxy, Clash Mi loopback e i servizi di pairing di SideStore per simulare la posizione GPS.</string>
+	<string>LocSP usa la rete locale per comunicare con Clash Mi loopback e i servizi di pairing di SideStore per simulare la posizione GPS.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>LocSP utilizza la posizione per centrare la mappa.</string>
 	<key>UIFileSharingEnabled</key>

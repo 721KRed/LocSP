@@ -18,9 +18,9 @@ enum TravelSpeed: String, CaseIterable, Identifiable {
 
     var labelWithIcon: String {
         switch self {
-        case .walk: return "Piedi · 5 km/h"
-        case .bike: return "Bici · 18 km/h"
-        case .car: return "Auto · 50 km/h"
+        case .walk: return "Piedi · 5"
+        case .bike: return "Bici · 18"
+        case .car: return "Auto · 50"
         }
     }
 
@@ -35,7 +35,6 @@ enum TravelSpeed: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @StateObject private var locationManager = LocationManager()
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var cameraPosition: MapCameraPosition = .region(
         MKCoordinateRegion(
@@ -71,12 +70,12 @@ struct ContentView: View {
                     Annotation("Partenza / Posizione", coordinate: selectedCoordinate) {
                         ZStack {
                             Circle()
-                                .fill(Color.red.opacity(0.24))
+                                .fill(Color.red.opacity(0.22))
                                 .frame(width: 40, height: 40)
                             Circle()
-                                .fill(.ultraThinMaterial)
+                                .fill(.regularMaterial)
                                 .frame(width: 28, height: 28)
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.8), lineWidth: 1.5))
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.5))
                                 .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
                             Image(systemName: "mappin.circle.fill")
                                 .font(.title2)
@@ -91,9 +90,9 @@ struct ContentView: View {
                                     .fill(Color.green.opacity(0.22))
                                     .frame(width: 40, height: 40)
                                 Circle()
-                                    .fill(.ultraThinMaterial)
+                                    .fill(.regularMaterial)
                                     .frame(width: 28, height: 28)
-                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.8), lineWidth: 1.5))
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.5))
                                     .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
                                 Image(systemName: "flag.checkered.circle.fill")
                                     .font(.title2)
@@ -106,19 +105,13 @@ struct ContentView: View {
                         Annotation("Posizione Attuale", coordinate: simCoord) {
                             ZStack {
                                 Circle()
-                                    .fill(Color.cyan.opacity(0.32))
+                                    .fill(Color.blue.opacity(0.28))
                                     .frame(width: 28, height: 28)
                                 Circle()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [.cyan, .blue],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
+                                    .fill(Color.blue)
                                     .frame(width: 15, height: 15)
-                                    .overlay(Circle().stroke(.white, lineWidth: 2))
-                                    .shadow(color: .blue.opacity(0.45), radius: 4)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 2.5))
+                                    .shadow(color: .blue.opacity(0.4), radius: 4)
                             }
                         }
                     }
@@ -152,7 +145,7 @@ struct ContentView: View {
                 searchBarView
                 if locationManager.isSimulating, let simCoord = locationManager.currentSimulatedCoordinate {
                     liveSimulationBadge(coord: simCoord)
-                        .padding(.top, 8)
+                        .padding(.top, 10)
                 }
                 Spacer()
                 controlPanelView
@@ -160,9 +153,15 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingPairingSettings) {
             PairingSettingsView(locationManager: locationManager)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.visible)
         }
         .sheet(item: $activeErrorLogItem) { item in
             LogViewerSheet(fileURL: item.url)
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.visible)
         }
         .alert("Inserisci Coordinate", isPresented: $showingManualCoords) {
             TextField("Latitudine (es. 41.9028)", text: $manualLatText)
@@ -178,34 +177,34 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Live GPS Pill
+    // MARK: - Live GPS Pill (iOS 26 Floating Lens)
 
     private func liveSimulationBadge(coord: CLLocationCoordinate2D) -> some View {
         HStack(spacing: 8) {
-            LiquidGlassStatusOrb(color: .green, isAnimating: false, size: 8)
-            Text(locationManager.isWalkingRoute ? "GPS PERCORSO" : "GPS ATTIVO")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.green)
-            Text(String(format: "%.5f, %.5f", coord.latitude, coord.longitude))
-                .font(.caption2.monospaced())
+            IOSLiquidGlassStatusDot(color: .green, isAnimating: false, size: 8)
+            Text(locationManager.isWalkingRoute ? "Percorso" : "GPS Attivo")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
+            Text(String(format: "%.5f, %.5f", coord.latitude, coord.longitude))
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .liquidGlassCapsule(tint: .green, elevation: 10)
+        .padding(.vertical, 8)
+        .iosLiquidGlassCapsule(level: .floating)
     }
 
-    // MARK: - Barra di Ricerca Liquid Glass
+    // MARK: - Barra di Ricerca (Apple Maps iOS 26)
 
     private var searchBarView: some View {
         VStack(spacing: 8) {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.secondary)
                     TextField(
-                        spoofMode == .singlePoint ? "Cerca luogo o indirizzo..." : "Cerca destinazione percorso...",
+                        spoofMode == .singlePoint ? "Cerca luogo o indirizzo" : "Cerca destinazione",
                         text: $searchText
                     )
                     .textFieldStyle(.plain)
@@ -229,24 +228,24 @@ struct ContentView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .liquidGlassCapsule(elevation: 12)
+                .frame(height: 46)
+                .iosLiquidGlassCapsule(level: .floating)
 
                 Button {
                     showingPairingSettings = true
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        Image(systemName: locationManager.connectionHealth.isReady ? "link" : "slider.horizontal.3")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(connectionAccentColor)
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.primary)
                             .frame(width: 46, height: 46)
-                            .liquidGlassCapsule(tint: connectionAccentColor, elevation: 12)
+                            .iosLiquidGlassCircle(level: .floating)
 
                         Circle()
                             .fill(connectionAccentColor)
-                            .frame(width: 10, height: 10)
-                            .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
-                            .offset(x: -3, y: 3)
+                            .frame(width: 11, height: 11)
+                            .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.8))
+                            .offset(x: -1, y: 1)
                     }
                 }
                 .buttonStyle(.plain)
@@ -260,8 +259,12 @@ struct ContentView: View {
                             Button(action: {
                                 selectSearchResult(item)
                             }) {
-                                HStack(spacing: 10) {
-                                    LiquidGlassIconBadge(systemImage: "mappin.and.ellipse", tint: .blue, size: 28)
+                                HStack(spacing: 12) {
+                                    IOSLiquidGlassSettingsIcon(
+                                        systemImage: "mappin.and.ellipse",
+                                        tint: .blue,
+                                        size: 28
+                                    )
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.name ?? "Luogo")
                                             .font(.subheadline.weight(.semibold))
@@ -276,49 +279,43 @@ struct ContentView: View {
                                     Spacer()
                                 }
                                 .padding(.vertical, 10)
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 14)
                             }
                             .buttonStyle(.plain)
 
                             if idx + 1 < searchResults.count {
-                                LiquidGlassDivider()
-                                    .padding(.horizontal, 12)
+                                IOSLiquidGlassRowDivider(leadingInset: 54)
                             }
                         }
                     }
                 }
-                .frame(maxHeight: 200)
-                .liquidGlassSurface(cornerRadius: 20, elevation: 14)
+                .frame(maxHeight: 210)
+                .iosLiquidGlass(cornerRadius: 24, level: .floating)
             }
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
     }
 
-    // MARK: - Pannello Controlli Liquid Glass
+    // MARK: - Dock Controlli Inferiore (iOS 26 Floating Liquid Glass Sheet)
 
     private var controlPanelView: some View {
         VStack(spacing: 12) {
-            // Connection header row
+            // Intestazione stato connessione
             HStack(spacing: 10) {
-                LiquidGlassStatusOrb(
+                IOSLiquidGlassStatusDot(
                     color: connectionAccentColor,
                     isAnimating: isCheckingConnection,
                     size: 10
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(pairingSummaryTitle)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
-                        LiquidGlassBadgePill(
-                            text: locationManager.tunnelMode.shortName,
-                            tint: connectionAccentColor
-                        )
-                    }
+                    Text(pairingSummaryTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
                     Text(pairingSummarySubtitle)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -328,23 +325,19 @@ struct ContentView: View {
                 Button {
                     showingPairingSettings = true
                 } label: {
-                    Label(
-                        locationManager.hasAnyPairingFile ? "Tunnel" : "Configura",
-                        systemImage: locationManager.hasAnyPairingFile ? "slider.horizontal.3" : "doc.badge.plus"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
+                    Text(locationManager.hasAnyPairingFile ? "Impostazioni" : "Configura")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
                 }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: locationManager.hasAnyPairingFile ? nil : .orange, cornerRadius: 12))
+                .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: locationManager.hasAnyPairingFile ? nil : .orange))
             }
 
-            // Mode switcher
-            LiquidGlassSegmentedControl(
+            // Selettore modalità Liquid Glass scorrevole
+            IOSLiquidGlassSegmentedControl(
                 options: SpoofMode.allCases,
                 selection: $spoofMode,
-                label: { $0.rawValue },
-                tint: .blue
+                label: { $0.rawValue }
             )
             .onChange(of: spoofMode) { _, newMode in
                 if newMode == .singlePoint {
@@ -353,40 +346,36 @@ struct ContentView: View {
             }
 
             if spoofMode == .routeWalk {
-                LiquidGlassSegmentedControl(
+                IOSLiquidGlassSegmentedControl(
                     options: TravelSpeed.allCases,
                     selection: $travelSpeed,
-                    label: { $0.labelWithIcon },
-                    tint: .cyan
+                    label: { $0.labelWithIcon }
                 )
 
                 if locationManager.isWalkingRoute {
                     VStack(spacing: 5) {
                         ProgressView(value: locationManager.routeProgress)
-                            .tint(.cyan)
+                            .tint(.blue)
                         HStack {
-                            Text(String(format: "Avanzamento: %d%%", Int(locationManager.routeProgress * 100)))
+                            Text(String(format: "Avanzamento %d%%", Int(locationManager.routeProgress * 100)))
                             Spacer()
                             Text(formattedDistance(locationManager.remainingDistanceMeters))
                         }
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.45))
-                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .iosLiquidGlass(cornerRadius: 14, level: .inset)
                 }
             }
 
-            // Coordinates bar
-            HStack(spacing: 8) {
+            // Riga coordinate + inserimento manuale
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(String(format: "Partenza · %.5f, %.5f", selectedCoordinate.latitude, selectedCoordinate.longitude))
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.5f, %.5f", selectedCoordinate.latitude, selectedCoordinate.longitude))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
                     if spoofMode == .routeWalk, let dest = destinationCoordinate {
                         Text(String(format: "Arrivo · %.5f, %.5f", dest.latitude, dest.longitude))
                             .font(.caption2.monospaced())
@@ -400,20 +389,17 @@ struct ContentView: View {
                     showingManualCoords = true
                 } label: {
                     Image(systemName: "location.viewfinder")
-                        .font(.subheadline.weight(.medium))
-                        .frame(width: 32, height: 32)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 34, height: 34)
                 }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 10))
+                .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
                 .accessibilityLabel("Inserisci coordinate manualmente")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04))
-            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .iosLiquidGlass(cornerRadius: 16, level: .inset)
 
-            // Primary action buttons
+            // Pulsanti principali a capsula iOS 26
             HStack(spacing: 10) {
                 Button(action: {
                     if spoofMode == .singlePoint {
@@ -435,9 +421,9 @@ struct ContentView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
+                    .frame(height: 48)
                 }
-                .buttonStyle(LiquidGlassProminentButtonStyle(tint: locationManager.isSimulating ? .cyan : .blue, cornerRadius: 16))
+                .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: .blue))
                 .disabled(!locationManager.hasAnyPairingFile || locationManager.isBusy || (spoofMode == .routeWalk && routeCoordinates.isEmpty))
 
                 if locationManager.isSimulating || locationManager.isWalkingRoute {
@@ -450,25 +436,25 @@ struct ContentView: View {
                             Text("Stop")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .padding(.vertical, 13)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 18)
+                        .frame(height: 48)
                     }
-                    .buttonStyle(LiquidGlassProminentButtonStyle(tint: .red, cornerRadius: 16))
+                    .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: .red))
                 } else if locationManager.hasAnyPairingFile {
                     Button(action: {
                         locationManager.stopSimulation()
                     }) {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 46, height: 46)
+                            .frame(width: 48, height: 48)
                     }
-                    .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 16))
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
                     .disabled(locationManager.isBusy)
                     .accessibilityLabel("Ripristina GPS reale")
                 }
             }
 
-            // Status / error callout
+            // Messaggio di stato / errore
             if !locationManager.statusMessage.isEmpty {
                 VStack(spacing: 8) {
                     Text(locationManager.statusMessage)
@@ -482,45 +468,36 @@ struct ContentView: View {
                             Button {
                                 activeErrorLogItem = IdentifiableLogURL(url: errURL)
                             } label: {
-                                Label("Vedi Log Errore", systemImage: "doc.text.magnifyingglass")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
+                                Label("Vedi Log", systemImage: "doc.text.magnifyingglass")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
                             }
-                            .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .orange, cornerRadius: 10))
+                            .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .orange))
 
                             ShareLink(item: errURL) {
-                                Label("Condividi Log", systemImage: "square.and.arrow.up")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
+                                Label("Condividi", systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
                             }
-                            .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 10))
+                            .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
                         }
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
-                            locationManager.hasActiveError
-                                ? Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.11)
-                                : (colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035))
-                        )
-                }
-                .overlay {
-                    if locationManager.hasActiveError {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.9)
-                    }
-                }
+                .iosLiquidGlass(
+                    cornerRadius: 16,
+                    level: .inset,
+                    tint: locationManager.hasActiveError ? .orange : nil
+                )
             }
         }
         .padding(16)
-        .liquidGlassSurface(cornerRadius: 26, tint: dockTintColor, elevation: 18)
-        .padding(.horizontal, 14)
+        .iosLiquidGlass(cornerRadius: 30, level: .floating)
+        .padding(.horizontal, 12)
         .padding(.bottom, 10)
     }
 
@@ -534,26 +511,20 @@ struct ContentView: View {
     private var connectionAccentColor: Color {
         switch locationManager.connectionHealth {
         case .ready: return .green
-        case .checking: return .cyan
+        case .checking: return .blue
         case .noPairing: return .orange
         case .warning: return .red
         }
     }
 
-    private var dockTintColor: Color? {
-        if locationManager.hasActiveError { return .orange }
-        if locationManager.isSimulating { return .green }
-        return nil
-    }
-
     private var pairingSummaryTitle: String {
         switch locationManager.connectionHealth {
         case .ready(let proto, _):
-            return "SideStore \(proto) OK"
+            return "\(proto) Connesso"
         case .checking:
-            return "Connessione Minimuxer..."
+            return "Connessione in corso…"
         case .noPairing:
-            return "Pairing SideStore mancante"
+            return "Pairing mancante"
         case .warning:
             return locationManager.hasAnyPairingFile ? "Tunnel non pronto" : "Pairing mancante"
         }
@@ -566,12 +537,7 @@ struct ContentView: View {
         }
         if locationManager.hasAnyPairingFile {
             switch locationManager.tunnelMode {
-            case .wireGuardEMProxy:
-                let empState = locationManager.isWireGuardEMProxyLoopbackVerified
-                    ? "Handshake OK"
-                    : (locationManager.isEMProxyRunning ? "EMProxy 51820" : "EMProxy avvio")
-                return "\(locationManager.networkTransportLabel) • \(empState)"
-            case .clashMiLoopback:
+            case .clashMiLoopback, .wireGuardEMProxy:
                 let cmState = locationManager.isClashMiLoopbackVerified ? "Loopback 10.7.0.1 OK" : "Attiva Clash Mi"
                 return "\(locationManager.networkTransportLabel) • \(cmState)"
             case .externalLocalVPN:
@@ -580,14 +546,14 @@ struct ContentView: View {
                 return "\(locationManager.networkTransportLabel) • Server \(locationManager.remoteServerIp)"
             }
         }
-        return "Importa .mobiledevicepairing / .rppairing o usa Wireless"
+        return "Importa il file di pairing di SideStore"
     }
 
     private var primaryButtonTitle: String {
         if spoofMode == .singlePoint {
             return locationManager.isSimulating ? "Aggiorna Posizione" : "Simula Posizione"
         } else {
-            return locationManager.isWalkingRoute ? "In Cammino..." : "Avvia Percorso"
+            return locationManager.isWalkingRoute ? "In Cammino…" : "Avvia Percorso"
         }
     }
 

@@ -6,10 +6,9 @@ import Minimuxer
 struct PairingSettingsView: View {
     @ObservedObject var locationManager: LocationManager
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showingFileImporter = false
-    @State private var draftTunnelMode: LocSPTunnelMode = .wireGuardEMProxy
+    @State private var draftTunnelMode: LocSPTunnelMode = .clashMiLoopback
     @State private var draftOverrideIP = ""
     @State private var draftRemoteIP = "10.7.0.2"
     @State private var draftRemotePairingPort = ""
@@ -18,46 +17,55 @@ struct PairingSettingsView: View {
     @State private var selectedLogItem: IdentifiableLogURL?
     @State private var savedLogFiles: [URL] = []
     @State private var isExportingDiag = false
-    @State private var wireGuardConfigURL: URL?
     @State private var clashMiConfigURL: URL?
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                LiquidGlassBackground()
-
-                ScrollView {
-                    VStack(spacing: 16) {
-                        statusCard
-                        tunnelCard
-                        pairingFilesCard
-                        wirelessPairingCard
-                        ddiCard
-                        logsCard
-                        guideCard
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+            ScrollView {
+                LazyVStack(spacing: 22) {
+                    statusSection
+                    tunnelSection
+                    pairingFilesSection
+                    wirelessPairingSection
+                    ddiSection
+                    logsSection
+                    guideSection
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
             }
-            .navigationTitle("Pairing & Tunnel")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollContentBackground(.hidden)
+            .background { IOSLiquidGlassSheetVeil() }
+            .navigationTitle("Impostazioni")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Fine") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 30, height: 30)
+                            .iosLiquidGlassCircle(level: .groupedCard)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Chiudi impostazioni")
                 }
             }
             .onAppear {
-                draftTunnelMode = locationManager.tunnelMode
+                let current = locationManager.tunnelMode
+                draftTunnelMode = LocSPTunnelMode.visibleCases.contains(current) ? current : .clashMiLoopback
                 draftOverrideIP = locationManager.overridePeerIp
                 draftRemoteIP = locationManager.remoteServerIp
                 draftRemotePairingPort = locationManager.customRemotePairingPort > 0
                     ? String(locationManager.customRemotePairingPort)
                     : ""
                 locationManager.refreshDDICacheStatus()
-                wireGuardConfigURL = locationManager.exportWireGuardConfigFile()
                 clashMiConfigURL = locationManager.exportClashMiConfigFile()
                 reloadLogFiles()
             }
@@ -69,6 +77,9 @@ struct PairingSettingsView: View {
             }
             .sheet(item: $selectedLogItem) { item in
                 LogViewerSheet(fileURL: item.url)
+                    .presentationBackground(.ultraThinMaterial)
+                    .presentationCornerRadius(32)
+                    .presentationDragIndicator(.visible)
             }
             .confirmationDialog(
                 "Rimuovere tutti i file di pairing salvati?",
@@ -112,378 +123,289 @@ struct PairingSettingsView: View {
 
     // MARK: - 1. Stato Connessione
 
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                LiquidGlassStatusOrb(
-                    color: healthAccentColor,
-                    isAnimating: isCheckingHealth,
-                    size: 12
-                )
+    private var statusSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Stato Connessione")
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(healthTitle)
-                        .font(.subheadline.weight(.bold))
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    IOSLiquidGlassStatusDot(
+                        color: healthAccentColor,
+                        isAnimating: isCheckingHealth,
+                        size: 11
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(healthTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let subtitle = healthSubtitle {
+                            Text(subtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        Task {
+                            await locationManager.refreshConnectionStatus()
+                            reloadLogFiles()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 34, height: 34)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .blue))
+                    .accessibilityLabel("Aggiorna stato connessione")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+
+                IOSLiquidGlassRowDivider(leadingInset: 16)
+
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(
+                        systemImage: "antenna.radiowaves.left.and.right",
+                        tint: .blue
+                    )
+                    Text("Rete Attiva")
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
-                    if let subtitle = healthSubtitle {
-                        Text(subtitle)
+                    Spacer()
+                    IOSLiquidGlassPillBadge(
+                        text: locationManager.networkTransportLabel,
+                        tint: locationManager.connectionHealth.isReady ? .green : .blue
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if locationManager.isCellularOnlyWithoutWifi && !locationManager.connectionHealth.isReady {
+                    IOSLiquidGlassRowDivider(leadingInset: 16)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Connessione su 4G/5G (Modalità Aereo)", systemImage: "airplane.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. Con \(locationManager.tunnelMode.shortName) attivo e Wi-Fi spento, attiva Modalità Aereo per 3–5 s restando su LocSP finché diventa verde.\n3. Disattiva Modalità Aereo: LocSP mantiene il tunnel su 4G/5G e monta automaticamente il DDI.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                Spacer(minLength: 6)
-
-                Button {
-                    Task {
-                        await locationManager.refreshConnectionStatus()
-                        reloadLogFiles()
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 36, height: 36)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: healthAccentColor, cornerRadius: 12))
-                .accessibilityLabel("Aggiorna stato connessione")
             }
-
-            LiquidGlassDivider()
-
-            HStack {
-                Label("Rete Attiva", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                LiquidGlassBadgePill(
-                    text: locationManager.networkTransportLabel,
-                    tint: locationManager.connectionHealth.isReady ? .green : .blue
-                )
-            }
-
-            if locationManager.isCellularOnlyWithoutWifi && !locationManager.connectionHealth.isReady {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Connessione su 4G/5G (Modalità Aereo)", systemImage: "airplane.circle.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                    Text("1. Scarica prima il DDI Offline qui sotto (una sola volta).\n2. Con \(locationManager.tunnelMode.shortName) attivo e Wi-Fi spento, attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde.\n3. Disattiva Modalità Aereo: LocSP verifica il tunnel su 4G/5G e monta automaticamente il DDI.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.9)
-                )
-            }
+            .frame(maxWidth: .infinity)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
         }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, tint: healthCardTint, elevation: 14)
     }
 
-    // MARK: - 2. Tunnel Loopback (Zero NetworkExtension)
+    // MARK: - 2. Tunnel Loopback (Clash Mi predefinito, WireGuard nascosto)
 
-    private var tunnelCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            LiquidGlassSectionHeader(
-                title: "Tunnel VPN & Rete",
-                subtitle: "Nessun entitlement NetworkExtension a pagamento richiesto",
-                systemImage: "network.badge.shield.half.filled",
-                tint: .cyan
-            )
+    private var tunnelSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Tunnel Loopback")
 
-            VStack(spacing: 8) {
-                ForEach(LocSPTunnelMode.allCases) { mode in
-                    tunnelModeOptionRow(mode)
-                }
-            }
-
-            LiquidGlassDivider()
-
-            if draftTunnelMode == .wireGuardEMProxy {
-                wireGuardEMProxyControls
-            } else if draftTunnelMode == .clashMiLoopback {
-                clashMiLoopbackControls
-            } else if draftTunnelMode == .externalLocalVPN {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("Override Peer IP (opzionale, vuoto = auto)", text: $draftOverrideIP)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled()
-                        .font(.subheadline)
-                        .liquidGlassInput()
-
-                    if !draftOverrideIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button {
-                            draftOverrideIP = ""
-                            applyConnectionDraft()
-                        } label: {
-                            Label("Ripristina Override IP (Auto)", systemImage: "arrow.counterclockwise")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 11))
+            VStack(spacing: 0) {
+                ForEach(Array(LocSPTunnelMode.visibleCases.enumerated()), id: \.element.id) { idx, mode in
+                    tunnelModeRow(mode)
+                    if idx + 1 < LocSPTunnelMode.visibleCases.count {
+                        IOSLiquidGlassRowDivider(leadingInset: 58)
                     }
                 }
-            } else {
-                TextField("IP Server Remoto (es. 10.7.0.2)", text: $draftRemoteIP)
-                    .keyboardType(.numbersAndPunctuation)
-                    .autocorrectionDisabled()
-                    .font(.subheadline)
-                    .liquidGlassInput()
-            }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Porta RemotePairing (vuoto = auto Bonjour / 49152)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                TextField("Auto Bonjour / 49152", text: $draftRemotePairingPort)
-                    .keyboardType(.numberPad)
-                    .autocorrectionDisabled()
-                    .font(.subheadline.monospaced())
-                    .liquidGlassInput()
-            }
+                IOSLiquidGlassRowDivider(leadingInset: 16)
 
-            Button {
-                applyConnectionDraft()
-            } label: {
-                Label("Salva e Verifica Connessione", systemImage: "checkmark.shield.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-            }
-            .buttonStyle(LiquidGlassProminentButtonStyle(tint: .blue, cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 12) {
+                    if draftTunnelMode == .clashMiLoopback {
+                        clashMiLoopbackControls
+                    } else if draftTunnelMode == .externalLocalVPN {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("Override Peer IP (opzionale, vuoto = auto)", text: $draftOverrideIP)
+                                .keyboardType(.numbersAndPunctuation)
+                                .autocorrectionDisabled()
+                                .font(.subheadline)
+                                .iosLiquidGlassInput()
 
-            Button {
-                locationManager.scanBonjourRemotePairingPorts()
-            } label: {
-                HStack(spacing: 8) {
-                    Label("Cerca Porta Bonjour (_remotepairing._tcp)", systemImage: "bonjour")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    if locationManager.isScanningBonjour {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            }
-            .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 13))
-            .disabled(locationManager.isScanningBonjour)
-
-            if !locationManager.discoveredBonjourServices.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(locationManager.discoveredBonjourServices) { svc in
-                        Button {
-                            draftRemotePairingPort = String(svc.port)
-                            applyConnectionDraft()
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(svc.name)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    if !svc.hostName.isEmpty {
-                                        Text(svc.hostName)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if !svc.addresses.isEmpty {
-                                        Text(svc.addresses.joined(separator: ", "))
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
+                            if !draftOverrideIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button {
+                                    draftOverrideIP = ""
+                                    applyConnectionDraft()
+                                } label: {
+                                    Label("Ripristina Override IP (Auto)", systemImage: "arrow.counterclockwise")
+                                        .font(.footnote.weight(.semibold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
                                 }
-                                Spacer()
-                                LiquidGlassBadgePill(text: ":\(svc.port)", tint: .cyan)
+                                .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
                         }
-                        .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 12))
+                    } else {
+                        TextField("IP Server Remoto (es. 10.7.0.2)", text: $draftRemoteIP)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .font(.subheadline)
+                            .iosLiquidGlassInput()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Porta RemotePairing (vuoto = auto Bonjour / 49152)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Auto Bonjour / 49152", text: $draftRemotePairingPort)
+                            .keyboardType(.numberPad)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                            .iosLiquidGlassInput()
+                    }
+
+                    Button {
+                        applyConnectionDraft()
+                    } label: {
+                        Label("Salva e Verifica Connessione", systemImage: "checkmark.shield.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                    }
+                    .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: .blue))
+
+                    Button {
+                        locationManager.scanBonjourRemotePairingPorts()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Cerca Porta Bonjour (_remotepairing._tcp)", systemImage: "bonjour")
+                                .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 4)
+                            if locationManager.isScanningBonjour {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 42)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
+                    .disabled(locationManager.isScanningBonjour)
+
+                    if !locationManager.discoveredBonjourServices.isEmpty {
+                        VStack(spacing: 8) {
+                            ForEach(locationManager.discoveredBonjourServices) { svc in
+                                Button {
+                                    draftRemotePairingPort = String(svc.port)
+                                    applyConnectionDraft()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(svc.name)
+                                                .font(.footnote.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if !svc.hostName.isEmpty {
+                                                Text(svc.hostName)
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if !svc.addresses.isEmpty {
+                                                Text(svc.addresses.joined(separator: ", "))
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(2)
+                                            }
+                                        }
+                                        Spacer()
+                                        IOSLiquidGlassPillBadge(text: ":\(svc.port)", tint: .blue)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .iosLiquidGlass(cornerRadius: 14, level: .inset)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
+                .padding(16)
             }
+            .frame(maxWidth: .infinity)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
 
-            Text(connectionSectionFooter)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            IOSLiquidGlassSectionFooter(text: connectionSectionFooter)
         }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
     }
 
-    private func tunnelModeOptionRow(_ mode: LocSPTunnelMode) -> some View {
+    private func tunnelModeRow(_ mode: LocSPTunnelMode) -> some View {
         let isSelected = (draftTunnelMode == mode)
         let accent = tunnelModeAccent(mode)
 
         return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                 draftTunnelMode = mode
             }
             if mode != locationManager.tunnelMode {
                 applyConnectionDraft(mode: mode)
             }
         } label: {
-            HStack(spacing: 11) {
-                LiquidGlassIconBadge(
+            HStack(spacing: 12) {
+                IOSLiquidGlassSettingsIcon(
                     systemImage: tunnelModeIcon(mode),
-                    tint: isSelected ? accent : Color.secondary,
-                    size: 32
+                    tint: accent
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(mode.displayName)
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
-                        if let badge = tunnelModeBadge(mode) {
-                            LiquidGlassBadgePill(text: badge, tint: accent)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                        if mode == .clashMiLoopback {
+                            IOSLiquidGlassPillBadge(text: "Consigliato", tint: .indigo)
                         }
                     }
                     Text(tunnelModeSubtitle(mode))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.body)
-                    .foregroundStyle(isSelected ? accent : Color.secondary.opacity(0.6))
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? accent : Color.secondary.opacity(0.45))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? accent.opacity(colorScheme == .dark ? 0.18 : 0.11)
-                            : (colorScheme == .dark ? Color.white.opacity(0.04) : Color.white.opacity(0.40))
-                    )
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? accent.opacity(colorScheme == .dark ? 0.58 : 0.45)
-                            : (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)),
-                        lineWidth: isSelected ? 1.2 : 0.8
-                    )
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var wireGuardEMProxyControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                LiquidGlassStatusOrb(
-                    color: locationManager.isWireGuardEMProxyLoopbackVerified
-                        ? .green
-                        : (locationManager.isEMProxyRunning ? .cyan : .orange),
-                    size: 10
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("EMProxy Server (SideStore)")
-                        .font(.caption.weight(.bold))
-                    Text(
-                        locationManager.isWireGuardEMProxyLoopbackVerified
-                            ? "Handshake WireGuard OK • 10.7.0.1 attivo"
-                            : (locationManager.isEMProxyRunning
-                                ? "In ascolto su 127.0.0.1:51820 • Peer 10.7.0.1"
-                                : "Avvio EMProxy in corso...")
-                    )
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(locationManager.isWireGuardEMProxyLoopbackVerified ? Color.green : Color.secondary)
-                }
-                Spacer()
-            }
-
-            Button {
-                locationManager.manualRestartEMProxyAndReconnect()
-            } label: {
-                Label("Riavvia EMProxy e Handshake WireGuard", systemImage: "bolt.horizontal.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-            }
-            .buttonStyle(LiquidGlassProminentButtonStyle(tint: .cyan, cornerRadius: 13))
-
-            if let wgURL = wireGuardConfigURL {
-                ShareLink(item: wgURL) {
-                    Label("Esporta LocSP_WireGuard.conf (/32)", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .blue, cornerRadius: 13))
-            }
-
-            if locationManager.isLegacyWireGuardSubnetDetected {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Profilo WireGuard /24 obsoleto rilevato", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                    Text("Il profilo attuale usa Address 10.7.0.10/24. Riesporta LocSP_WireGuard.conf (aggiornato a 10.7.0.10/32 point-to-point) e reimportalo nell'app WireGuard per massima stabilità in Modalità Aereo.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.8)
-                )
-            }
-
-            Text("1. Installa WireGuard (gratis su App Store) e importa LocSP_WireGuard.conf.\n2. Attiva il tunnel in WireGuard.\n3. Torna su LocSP: EMProxy esegue l'handshake su 10.7.0.1 e gestisce automaticamente cambi rete e Modalità Aereo.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.45))
-        )
     }
 
     @ViewBuilder
     private var clashMiLoopbackControls: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                LiquidGlassStatusOrb(
+                IOSLiquidGlassStatusDot(
                     color: locationManager.isClashMiLoopbackVerified ? .green : .indigo,
-                    size: 10
+                    size: 9
                 )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Clash Mi Loopback (StikDebug)")
-                        .font(.caption.weight(.bold))
+                    Text("Loopback Clash Mi (10.7.0.1)")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
                     Text(
                         locationManager.isClashMiLoopbackVerified
-                            ? "Loopback 10.7.0.1 verificato • Pronto"
-                            : "Usa loopback-address: [10.7.0.1] nativo di Clash Mi"
+                            ? "Loopback verificato • Pronto"
+                            : "Profilo loopback-address nativo di Clash Mi"
                     )
-                    .font(.caption2.monospaced())
+                    .font(.caption)
                     .foregroundStyle(locationManager.isClashMiLoopbackVerified ? Color.green : Color.secondary)
                 }
                 Spacer()
@@ -492,334 +414,351 @@ struct PairingSettingsView: View {
             if let cmURL = clashMiConfigURL {
                 ShareLink(item: cmURL) {
                     Label("Esporta LocSP_ClashMi_loopback.yaml", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                        .frame(height: 42)
                 }
-                .buttonStyle(LiquidGlassProminentButtonStyle(tint: .indigo, cornerRadius: 13))
+                .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: .indigo))
             }
 
-            Text("1. Installa Clash Mi (gratis su App Store).\n2. Esporta LocSP_ClashMi_loopback.yaml e importalo in Clash Mi.\n3. Attiva il tunnel in Clash Mi e torna su LocSP: nessun socket UDP in background, zero errori di firma NetworkExtension.")
-                .font(.caption2)
+            Text("1. Installa Clash Mi (gratis su App Store).\n2. Esporta LocSP_ClashMi_loopback.yaml e importalo in Clash Mi.\n3. Attiva il tunnel in Clash Mi e torna su LocSP.")
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.45))
-        )
+        .padding(14)
+        .iosLiquidGlass(cornerRadius: 18, level: .inset)
     }
 
-    // MARK: - 3. File di Pairing
+    // MARK: - 3. File di Pairing (SideStore)
 
-    private var pairingFilesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            LiquidGlassSectionHeader(
-                title: "File di Pairing (SideStore)",
-                subtitle: "RemotePairing (.rppairing / .plist) o Lockdown (.mobiledevicepairing)",
-                systemImage: "doc.text.fill",
-                tint: .blue
-            )
+    private var pairingFilesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Pairing SideStore")
 
-            VStack(spacing: 8) {
-                HStack {
-                    Label("RemotePairing (RPPairing)", systemImage: locationManager.hasRemotePairingFile ? "checkmark.circle.fill" : "circle")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(locationManager.hasRemotePairingFile ? Color.green : Color.secondary)
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(
+                        systemImage: "doc.text.fill",
+                        tint: locationManager.hasRemotePairingFile ? .green : .gray
+                    )
+                    Text("RemotePairing (.rppairing)")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
                     Spacer()
-                    LiquidGlassBadgePill(
+                    IOSLiquidGlassPillBadge(
                         text: locationManager.hasRemotePairingFile ? "Presente" : "Assente",
-                        tint: locationManager.hasRemotePairingFile ? Color.green : Color.secondary
+                        tint: locationManager.hasRemotePairingFile ? .green : .secondary
                     )
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-                LiquidGlassDivider()
+                IOSLiquidGlassRowDivider(leadingInset: 58)
 
-                HStack {
-                    Label("Lockdown (.mobiledevicepairing)", systemImage: locationManager.hasLockdownPairingFile ? "checkmark.circle.fill" : "circle")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(locationManager.hasLockdownPairingFile ? Color.green : Color.secondary)
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(
+                        systemImage: "key.fill",
+                        tint: locationManager.hasLockdownPairingFile ? .green : .gray
+                    )
+                    Text("Lockdown (.mobiledevicepairing)")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Spacer()
-                    LiquidGlassBadgePill(
+                    IOSLiquidGlassPillBadge(
                         text: locationManager.hasLockdownPairingFile ? "Presente" : "Assente",
-                        tint: locationManager.hasLockdownPairingFile ? Color.green : Color.secondary
+                        tint: locationManager.hasLockdownPairingFile ? .green : .secondary
                     )
                 }
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.45))
-            )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-            Button {
-                showingFileImporter = true
-            } label: {
-                Label("Importa File di Pairing SideStore", systemImage: "doc.badge.plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-            }
-            .buttonStyle(LiquidGlassProminentButtonStyle(tint: .blue, cornerRadius: 14))
+                IOSLiquidGlassRowDivider(leadingInset: 16)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Protocollo Preferito")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                LiquidGlassSegmentedControl(
-                    options: PreferredPairingProtocol.allCases,
-                    selection: Binding(
-                        get: { locationManager.preferredProtocol },
-                        set: { locationManager.setPreferredProtocol($0) }
-                    ),
-                    label: { proto in
-                        switch proto {
-                        case .auto: return "Auto"
-                        case .rppairing: return "RPPairing"
-                        case .lockdown: return "Lockdown"
-                        }
-                    },
-                    tint: .blue
-                )
-            }
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("Importa File di Pairing", systemImage: "doc.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                    }
+                    .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: .blue))
 
-            if locationManager.hasAnyPairingFile {
-                Button {
-                    showDeleteConfirm = true
-                } label: {
-                    Label("Rimuovi File di Pairing", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .red, cornerRadius: 13))
-            }
-        }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
-    }
-
-    // MARK: - 4. Pairing Wireless
-
-    private var wirelessPairingCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            LiquidGlassSectionHeader(
-                title: "Pairing Wireless Senza PC",
-                subtitle: "Host Bonjour _remotepairing-pairable-host._tcp (stile SideStore)",
-                systemImage: "wifi.circle.fill",
-                tint: .teal
-            )
-
-            if locationManager.isWirelessPairingActive {
-                if let pin = locationManager.wirelessPairingPin {
-                    VStack(spacing: 4) {
-                        Text("PIN Pairing Wireless")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Protocollo Preferito")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(pin)
-                            .font(.system(.largeTitle, design: .monospaced).weight(.bold))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
+                        IOSLiquidGlassSegmentedControl(
+                            options: PreferredPairingProtocol.allCases,
+                            selection: Binding(
+                                get: { locationManager.preferredProtocol },
+                                set: { locationManager.setPreferredProtocol($0) }
+                            ),
+                            label: { proto in
+                                switch proto {
+                                case .auto: return "Auto"
+                                case .rppairing: return "RPPairing"
+                                case .lockdown: return "Lockdown"
+                                }
+                            }
+                        )
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.teal.opacity(colorScheme == .dark ? 0.16 : 0.11))
-                    )
+
+                    if locationManager.hasAnyPairingFile {
+                        Button {
+                            showDeleteConfirm = true
+                        } label: {
+                            Label("Rimuovi File di Pairing", systemImage: "trash")
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                        }
+                        .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .red))
+                    }
+                }
+                .padding(16)
+            }
+            .frame(maxWidth: .infinity)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
+
+            IOSLiquidGlassSectionFooter(
+                text: "Supporta sia file RemotePairing (.rppairing / .plist) sia file Lockdown (.mobiledevicepairing) generati con idevice_pair, iLoader o JitterbugPair per SideStore."
+            )
+        }
+    }
+
+    // MARK: - 4. Pairing Wireless Senza PC
+
+    private var wirelessPairingSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Pairing Wireless")
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(systemImage: "wifi", tint: .teal)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pairing Senza PC")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("Host Bonjour stile SideStore")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                 }
 
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(locationManager.wirelessPairingStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Button {
-                    locationManager.stopWirelessPairing()
-                } label: {
-                    Label("Annulla Pairing Wireless", systemImage: "xmark.circle.fill")
-                        .font(.caption.weight(.semibold))
+                if locationManager.isWirelessPairingActive {
+                    if let pin = locationManager.wirelessPairingPin {
+                        VStack(spacing: 4) {
+                            Text("PIN Pairing Wireless")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(pin)
+                                .font(.system(.largeTitle, design: .monospaced).weight(.bold))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .red, cornerRadius: 13))
-            } else {
-                Button {
-                    locationManager.startWirelessPairing()
-                } label: {
-                    Label("Avvia Pairing Wireless (SideStore)", systemImage: "wifi.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .teal, cornerRadius: 14))
+                        .padding(.vertical, 12)
+                        .iosLiquidGlass(cornerRadius: 16, level: .inset, tint: .teal)
+                    }
 
-                if !locationManager.wirelessPairingStatus.isEmpty {
-                    Text(locationManager.wirelessPairingStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(locationManager.wirelessPairingStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button {
+                        locationManager.stopWirelessPairing()
+                    } label: {
+                        Label("Annulla Pairing Wireless", systemImage: "xmark.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .red))
+                } else {
+                    Button {
+                        locationManager.startWirelessPairing()
+                    } label: {
+                        Label("Avvia Pairing Wireless", systemImage: "wifi.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .teal))
+
+                    if !locationManager.wirelessPairingStatus.isEmpty {
+                        Text(locationManager.wirelessPairingStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
 
-            Text("Richiede Wi-Fi attiva, Modalità Sviluppatore ON e permesso Rete Locale. Se hai già importato il file di pairing sopra, non serve ripeterlo.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            IOSLiquidGlassSectionFooter(
+                text: "Richiede Wi-Fi attiva, Modalità Sviluppatore ON e permesso Rete Locale. Se hai già importato il file di pairing sopra, non serve ripeterlo."
+            )
         }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
     }
 
     // MARK: - 5. Developer Disk Image (iOS 17+)
 
-    private var ddiCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            LiquidGlassSectionHeader(
-                title: "Developer Disk Image (iOS 17+)",
-                subtitle: "Cache offline e montaggio automatico su Wi-Fi o 4G/5G",
-                systemImage: "externaldrive.fill",
-                tint: locationManager.isDDIMounted ? .green : .orange
-            )
+    private var ddiSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Developer Disk Image")
 
-            VStack(spacing: 8) {
-                HStack {
-                    Label(
-                        locationManager.isDDICachedOffline ? "Cache DDI offline pronta (~20 MB)" : "DDI non ancora in cache offline",
-                        systemImage: locationManager.isDDICachedOffline ? "checkmark.icloud.fill" : "icloud.and.arrow.down"
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(
+                        systemImage: locationManager.isDDICachedOffline ? "checkmark.icloud.fill" : "icloud.and.arrow.down.fill",
+                        tint: locationManager.isDDICachedOffline ? .green : .blue
                     )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(locationManager.isDDICachedOffline ? Color.green : Color.secondary)
+                    Text(locationManager.isDDICachedOffline ? "Cache offline pronta (~20 MB)" : "Cache offline assente")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if locationManager.isDownloadingDDI {
                         ProgressView().controlSize(.small)
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-                LiquidGlassDivider()
+                IOSLiquidGlassRowDivider(leadingInset: 58)
 
-                HStack {
-                    Label(
-                        locationManager.isDDIMounted ? "Developer Disk Image montato" : "Developer Disk Image non montato",
-                        systemImage: locationManager.isDDIMounted ? "externaldrive.fill.badge.checkmark" : "externaldrive"
+                HStack(spacing: 12) {
+                    IOSLiquidGlassSettingsIcon(
+                        systemImage: locationManager.isDDIMounted ? "externaldrive.fill.badge.checkmark" : "externaldrive.fill",
+                        tint: locationManager.isDDIMounted ? .green : .orange
                     )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(locationManager.isDDIMounted ? Color.green : Color.orange)
+                    Text(locationManager.isDDIMounted ? "DDI montato" : "DDI non montato")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if locationManager.isMountingDDI {
                         ProgressView().controlSize(.small)
                     }
                 }
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.45))
-            )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-            HStack(spacing: 10) {
-                Button {
-                    locationManager.preDownloadDDIFiles()
-                } label: {
-                    Label(
-                        locationManager.isDDICachedOffline ? "Aggiorna Cache" : "Scarica DDI",
-                        systemImage: "arrow.down.to.line.circle"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .blue, cornerRadius: 13))
-                .disabled(locationManager.isDownloadingDDI)
+                IOSLiquidGlassRowDivider(leadingInset: 16)
 
-                Button {
-                    locationManager.mountDDIManually()
-                } label: {
-                    Label("Monta DDI", systemImage: "arrow.down.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(LiquidGlassProminentButtonStyle(tint: locationManager.isDDIMounted ? .green : .orange, cornerRadius: 13))
-                .disabled(!locationManager.hasAnyPairingFile || locationManager.isMountingDDI)
-            }
-
-            Text("Scarica i file DDI (Image.dmg, trustcache, BuildManifest) prima di passare a 4G/5G: restano in cache offline così il montaggio parte subito dopo la Modalità Aereo.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
-    }
-
-    // MARK: - 6. Log Errori e Diagnostica
-
-    private var logsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            LiquidGlassSectionHeader(
-                title: "Log Errori e Diagnostica",
-                subtitle: "File → Su iPhone → LocSP → locsp_last_error.log",
-                systemImage: "doc.text.magnifyingglass",
-                tint: locationManager.hasActiveError ? .orange : .purple
-            )
-
-            if let lastErrURL = locationManager.lastErrorLogURL,
-               FileManager.default.fileExists(atPath: lastErrURL.path) {
                 HStack(spacing: 10) {
                     Button {
-                        selectedLogItem = IdentifiableLogURL(url: lastErrURL)
+                        locationManager.preDownloadDDIFiles()
                     } label: {
-                        Label("Ultimo Errore", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption.weight(.semibold))
+                        Label(
+                            locationManager.isDDICachedOffline ? "Aggiorna" : "Scarica DDI",
+                            systemImage: "arrow.down.to.line"
+                        )
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 42)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .blue))
+                    .disabled(locationManager.isDownloadingDDI)
+
+                    Button {
+                        locationManager.mountDDIManually()
+                    } label: {
+                        Label("Monta DDI", systemImage: "arrow.down.circle.fill")
+                            .font(.footnote.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .frame(height: 42)
                     }
-                    .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .orange, cornerRadius: 13))
-
-                    ShareLink(item: lastErrURL) {
-                        Label("Condividi", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-                    .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 13))
+                    .buttonStyle(IOSLiquidGlassPrimaryButtonStyle(tint: locationManager.isDDIMounted ? .green : .orange))
+                    .disabled(!locationManager.hasAnyPairingFile || locationManager.isMountingDDI)
                 }
+                .padding(16)
             }
+            .frame(maxWidth: .infinity)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
 
-            Button {
-                guard !isExportingDiag else { return }
-                isExportingDiag = true
-                Task {
-                    let url = await locationManager.exportDiagnosticLogAsync()
-                    isExportingDiag = false
-                    reloadLogFiles()
-                    selectedLogItem = IdentifiableLogURL(url: url)
-                }
-            } label: {
-                HStack {
-                    Label("Crea e Apri Snapshot Diagnostico", systemImage: "waveform.path.ecg")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    if isExportingDiag {
-                        ProgressView().controlSize(.small)
+            IOSLiquidGlassSectionFooter(
+                text: "Scarica i file DDI prima di usare i dati mobili 4G/5G: restano in cache offline così il montaggio parte subito dopo la Modalità Aereo."
+            )
+        }
+    }
+
+    // MARK: - 6. Diagnostica e Log
+
+    private var logsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Diagnostica e Log")
+
+            VStack(spacing: 0) {
+                VStack(spacing: 10) {
+                    if let lastErrURL = locationManager.lastErrorLogURL,
+                       FileManager.default.fileExists(atPath: lastErrURL.path) {
+                        HStack(spacing: 10) {
+                            Button {
+                                selectedLogItem = IdentifiableLogURL(url: lastErrURL)
+                            } label: {
+                                Label("Ultimo Errore", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                            }
+                            .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .orange))
+
+                            ShareLink(item: lastErrURL) {
+                                Label("Condividi", systemImage: "square.and.arrow.up")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                            }
+                            .buttonStyle(IOSLiquidGlassSecondaryButtonStyle())
+                        }
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-            }
-            .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .purple, cornerRadius: 13))
-            .disabled(isExportingDiag)
 
-            if !savedLogFiles.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(Array(savedLogFiles.prefix(8)), id: \.self) { url in
+                    Button {
+                        guard !isExportingDiag else { return }
+                        isExportingDiag = true
+                        Task {
+                            let url = await locationManager.exportDiagnosticLogAsync()
+                            isExportingDiag = false
+                            reloadLogFiles()
+                            selectedLogItem = IdentifiableLogURL(url: url)
+                        }
+                    } label: {
+                        HStack {
+                            Label("Crea Snapshot Diagnostico", systemImage: "waveform.path.ecg")
+                                .font(.footnote.weight(.semibold))
+                            Spacer()
+                            if isExportingDiag {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 42)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .purple))
+                    .disabled(isExportingDiag)
+                }
+                .padding(16)
+
+                if !savedLogFiles.isEmpty {
+                    IOSLiquidGlassRowDivider(leadingInset: 16)
+
+                    ForEach(Array(savedLogFiles.prefix(8).enumerated()), id: \.element) { idx, url in
                         Button {
                             selectedLogItem = IdentifiableLogURL(url: url)
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 Image(systemName: url.lastPathComponent.hasPrefix("locsp_error_") ? "doc.badge.ellipsis" : "doc.text")
+                                    .font(.subheadline)
                                     .foregroundStyle(url.lastPathComponent.hasPrefix("locsp_error_") ? Color.red : Color.secondary)
                                 Text(url.lastPathComponent)
                                     .font(.caption.monospaced())
@@ -827,67 +766,71 @@ struct PairingSettingsView: View {
                                     .lineLimit(1)
                                 Spacer()
                                 Image(systemName: "chevron.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(LiquidGlassSecondaryButtonStyle(cornerRadius: 11))
+                        .buttonStyle(.plain)
+
+                        if idx + 1 < min(savedLogFiles.count, 8) {
+                            IOSLiquidGlassRowDivider(leadingInset: 42)
+                        }
                     }
-                }
 
-                Button {
-                    showClearLogsConfirm = true
-                } label: {
-                    Label("Cancella Log Salvati", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
+                    IOSLiquidGlassRowDivider(leadingInset: 16)
+
+                    Button {
+                        showClearLogsConfirm = true
+                    } label: {
+                        Label("Cancella Log Salvati", systemImage: "trash")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                    }
+                    .buttonStyle(IOSLiquidGlassSecondaryButtonStyle(tint: .red))
+                    .padding(16)
                 }
-                .buttonStyle(LiquidGlassSecondaryButtonStyle(tint: .red, cornerRadius: 12))
             }
+            .frame(maxWidth: .infinity)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
 
-            Text("Le chiavi private del file di pairing non vengono mai salvate nei log diagnostici.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
-    }
-
-    // MARK: - 7. Requisiti Rapidi
-
-    private var guideCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            LiquidGlassSectionHeader(
-                title: "Requisiti Rapidi",
-                subtitle: "Compatibile al 100% con Apple ID gratuito e SideStore",
-                systemImage: "sparkles",
-                tint: .mint
+            IOSLiquidGlassSectionFooter(
+                text: "I report vengono salvati in File → Su iPhone → LocSP → locsp_last_error.log senza includere mai chiavi private."
             )
-
-            guideRow(number: "1", text: "Attiva Modalità Sviluppatore in Impostazioni → Privacy e sicurezza.")
-            guideRow(number: "2", text: "Scegli WireGuard + EMProxy (SideStore) oppure Clash Mi Loopback (StikDebug), esporta il profilo e attivalo nella rispettiva app App Store.")
-            guideRow(number: "3", text: "Importa lo stesso file di pairing usato da SideStore (1 solo App ID slot, nessun NetworkExtension a pagamento).")
         }
-        .padding(16)
-        .liquidGlassSurface(cornerRadius: 22, elevation: 14)
     }
 
-    private func guideRow(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+    // MARK: - 7. Guida Rapida
+
+    private var guideSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            IOSLiquidGlassSectionLabel(title: "Guida Rapida")
+
+            VStack(alignment: .leading, spacing: 12) {
+                guideStep(number: "1", text: "Attiva Modalità Sviluppatore in Impostazioni → Privacy e sicurezza.")
+                IOSLiquidGlassRowDivider(leadingInset: 34)
+                guideStep(number: "2", text: "Esporta LocSP_ClashMi_loopback.yaml, importalo nell'app gratuita Clash Mi (App Store) e attiva il tunnel.")
+                IOSLiquidGlassRowDivider(leadingInset: 34)
+                guideStep(number: "3", text: "Importa lo stesso file di pairing usato da SideStore (compatibile al 100% con Apple ID gratuito).")
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .iosLiquidGlass(cornerRadius: 26, level: .groupedCard)
+        }
+    }
+
+    private func guideStep(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
             Text(number)
-                .font(.caption2.weight(.bold))
+                .font(.caption.weight(.bold))
                 .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle().fill(
-                        LinearGradient(colors: [.cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-                )
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.blue))
             Text(text)
-                .font(.caption)
+                .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -903,18 +846,9 @@ struct PairingSettingsView: View {
     private var healthAccentColor: Color {
         switch locationManager.connectionHealth {
         case .noPairing: return .orange
-        case .checking: return .cyan
+        case .checking: return .blue
         case .ready: return .green
         case .warning: return .red
-        }
-    }
-
-    private var healthCardTint: Color? {
-        switch locationManager.connectionHealth {
-        case .ready: return .green
-        case .warning: return .red
-        case .noPairing: return .orange
-        case .checking: return .cyan
         }
     }
 
@@ -923,7 +857,7 @@ struct PairingSettingsView: View {
         case .noPairing:
             return "Pairing mancante"
         case .checking:
-            return "Verifica Minimuxer..."
+            return "Verifica Minimuxer…"
         case .ready(let proto, let peer):
             return "Connesso (\(proto) • \(peer))"
         case .warning:
@@ -936,7 +870,7 @@ struct PairingSettingsView: View {
         case .noPairing:
             return "Importa il pairing file di SideStore."
         case .checking:
-            return "Ricerca tunnel \(locationManager.tunnelMode.shortName)..."
+            return "Ricerca tunnel \(locationManager.tunnelMode.shortName)…"
         case .ready:
             return locationManager.isDDIMounted ? "DDI montato • Pronto al GPS spoofing" : "DDI verrà montato automaticamente all'avvio"
         case .warning(let detail):
@@ -946,53 +880,45 @@ struct PairingSettingsView: View {
 
     private func tunnelModeIcon(_ mode: LocSPTunnelMode) -> String {
         switch mode {
-        case .wireGuardEMProxy: return "bolt.shield.fill"
-        case .clashMiLoopback: return "arrow.triangle.2.circlepath.circle.fill"
+        case .clashMiLoopback: return "arrow.triangle.2.circlepath"
         case .externalLocalVPN: return "lock.shield.fill"
         case .remoteServer: return "server.rack"
+        case .wireGuardEMProxy: return "bolt.shield.fill"
         }
     }
 
     private func tunnelModeAccent(_ mode: LocSPTunnelMode) -> Color {
         switch mode {
-        case .wireGuardEMProxy: return .cyan
         case .clashMiLoopback: return .indigo
         case .externalLocalVPN: return .blue
         case .remoteServer: return .purple
-        }
-    }
-
-    private func tunnelModeBadge(_ mode: LocSPTunnelMode) -> String? {
-        switch mode {
-        case .wireGuardEMProxy: return "Apple ID Free"
-        case .clashMiLoopback: return "Zero Socket"
-        case .externalLocalVPN, .remoteServer: return nil
+        case .wireGuardEMProxy: return .cyan
         }
     }
 
     private func tunnelModeSubtitle(_ mode: LocSPTunnelMode) -> String {
         switch mode {
-        case .wireGuardEMProxy:
-            return "Server EMProxy locale (127.0.0.1:51820) + app ufficiale WireGuard."
         case .clashMiLoopback:
-            return "Profilo Mihomo loopback.yaml nativo (10.7.0.1) sull'app Clash Mi."
+            return "Loopback nativo 10.7.0.1 tramite app gratuita Clash Mi."
         case .externalLocalVPN:
             return "Usa StosVPN o LocalDevVPN già configurato sul dispositivo."
         case .remoteServer:
             return "Connessione diretta via IP verso un server remoto."
+        case .wireGuardEMProxy:
+            return "Server EMProxy locale + WireGuard."
         }
     }
 
     private var connectionSectionFooter: String {
         switch draftTunnelMode {
-        case .wireGuardEMProxy:
-            return "Architettura SideStore 0.7+: usa il server EMProxy integrato (127.0.0.1:51820) con l'app gratuita WireGuard (App Store). Funziona su Apple ID gratuito con recupero automatico dopo Modalità Aereo e cambi rete."
         case .clashMiLoopback:
-            return "Architettura StikDebug: genera LocSP_ClashMi_loopback.yaml con loopback-address 10.7.0.1 gestito direttamente dall'app gratuita Clash Mi (App Store), senza socket UDP in background né NetworkExtension in LocSP."
+            return "Usa LocSP_ClashMi_loopback.yaml con loopback-address 10.7.0.1 nell'app gratuita Clash Mi (App Store): stabile in background, compatibile con Apple ID gratuito."
         case .externalLocalVPN:
             return "Usa una VPN loopback esterna (StosVPN / LocalDevVPN). Imposta Tunnel IP 10.7.0.2/30 e Device IP 10.7.0.1/32 lasciando Override Peer IP vuoto."
         case .remoteServer:
             return "Connette LocSP direttamente all'indirizzo IP remoto specificato sopra."
+        case .wireGuardEMProxy:
+            return "Modalità WireGuard + EMProxy."
         }
     }
 }
@@ -1010,20 +936,19 @@ struct LogViewerSheet: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                LiquidGlassBackground()
-
-                ScrollView([.vertical, .horizontal]) {
-                    Text(logContent)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .liquidGlassSurface(cornerRadius: 18, elevation: 10)
-                        .padding(14)
-                }
+            ScrollView([.vertical, .horizontal]) {
+                Text(logContent)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .iosLiquidGlass(cornerRadius: 20, level: .groupedCard)
+                    .padding(14)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollContentBackground(.hidden)
+            .background { IOSLiquidGlassSheetVeil() }
             .navigationTitle(fileURL.lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
