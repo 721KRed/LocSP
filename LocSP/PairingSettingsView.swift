@@ -475,11 +475,13 @@ struct PairingSettingsView: View {
                 Text("EMProxy Server (WireGuard)")
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                Text(locationManager.isEMProxyRunning
-                     ? "In ascolto su 127.0.0.1:51820 • Peer 10.7.0.1"
-                     : "Avvio EMProxy in corso...")
+                Text(locationManager.isWireGuardEMProxyLoopbackVerified
+                     ? "Handshake WireGuard OK • 10.7.0.1 attivo"
+                     : (locationManager.isEMProxyRunning
+                        ? "In ascolto su 127.0.0.1:51820 • Peer 10.7.0.1"
+                        : "Avvio EMProxy in corso..."))
                     .font(.caption2.monospaced())
-                    .foregroundColor(.secondary)
+                    .foregroundColor(locationManager.isWireGuardEMProxyLoopbackVerified ? .green : .secondary)
             }
         }
 

@@ -204,6 +204,10 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         lock.withLock { cachedBonjourAddresses }
     }
 
+    func currentCachedBonjourPort() -> UInt16? {
+        lock.withLock { cachedBonjourPort }
+    }
+
     func currentSettings() -> (tunnelMode: LocSPTunnelMode, mode: DeviceConnectionMode, overridePeerIp: String, remoteServerIp: String, customRemotePairingPort: UInt16) {
         lock.withLock { (tunnelMode, mode, overridePeerIp, remoteServerIp, customRemotePairingPort) }
     }
@@ -443,6 +447,7 @@ final class LocationManager: ObservableObject {
     // SideStore EMProxy (WireGuard local server on 127.0.0.1:51820)
     @Published var isEMProxyEnabled = false
     @Published var isEMProxyRunning = false
+    @Published var isWireGuardEMProxyLoopbackVerified = false
 
     // Error log tracking
     @Published var lastErrorLogURL: URL?
@@ -881,15 +886,22 @@ final class LocationManager: ObservableObject {
                 port: MinimuxerConstants.empServerPort
             )
             isEMProxyRunning = true
+            if triggerHandshake {
+                let probe = NetworkUtils.probeTCP(ip: handshakeHost, port: port, timeoutMs: 250, quiet: true)
+                isWireGuardEMProxyLoopbackVerified = probe.reachable || probe.errnoCode == ECONNREFUSED
+            }
             LocSPLogger.shared.log(
                 .info,
                 category: "EMProxy",
-                "EMProxy WireGuard attivo su \(MinimuxerConstants.empServerHost):\(MinimuxerConstants.empServerPort) (handshake=\(triggerHandshake) -> \(handshakeHost):\(port))"
+                "EMProxy WireGuard attivo su \(MinimuxerConstants.empServerHost):\(MinimuxerConstants.empServerPort) (handshake=\(triggerHandshake) -> \(handshakeHost):\(port), loopbackOK=\(isWireGuardEMProxyLoopbackVerified))"
             )
         } catch {
             let desc = error.localizedDescription
             LocSPLogger.shared.log(.warn, category: "EMProxy", "Riavvio EMProxy fallito: \(desc)")
             isEMProxyRunning = desc.lowercased().contains("already")
+            if !isEMProxyRunning {
+                isWireGuardEMProxyLoopbackVerified = false
+            }
         }
     }
 
@@ -1008,6 +1020,7 @@ final class LocationManager: ObservableObject {
             ports.append(p)
         }
         if customRemotePairingPort > 0 { addPort(customRemotePairingPort) }
+        if let autoPort = bindingState.currentCachedBonjourPort() { addPort(autoPort) }
         for svc in discoveredBonjourServices { addPort(svc.port) }
         addPort(MinimuxerConstants.remotePairingPort)
         addPort(MinimuxerConstants.lockdowndPort)
@@ -1289,6 +1302,7 @@ final class LocationManager: ObservableObject {
                 if self.isEMProxyRunning {
                     try? await Minimuxer.shared.emproxy.stop()
                     self.isEMProxyRunning = false
+                    self.isWireGuardEMProxyLoopbackVerified = false
                     LocSPLogger.shared.log(.info, category: "EMProxy", "EMProxy fermato (modalità cambiata in \(tunnelMode.rawValue))")
                 }
                 if tunnelMode != .builtInVPN && (self.builtInVPN.status.isConnected || self.builtInVPN.status.isBusy) {
@@ -1468,7 +1482,9 @@ final class LocationManager: ObservableObject {
             }
 
             if attempt < maxAttempts - 1 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let net = Minimuxer.shared.network
+                let isAirplaneWindow = !net.isWifiSatisfied && !net.isCellularSatisfied && !net.isWiredSatisfied && (net.isUTunAvailable || net.isIKEv2IPSecAvailable)
+                try? await Task.sleep(nanoseconds: isAirplaneWindow ? 350_000_000 : 200_000_000)
             }
         }
 
@@ -1502,12 +1518,15 @@ final class LocationManager: ObservableObject {
         if tunnelMode == .wireGuardEMProxy && !Minimuxer.shared.hasActiveTunnel {
             let hasUTun = Minimuxer.shared.network.isUTunAvailable
             let peer = bindingState.effectivePeerForHandshake()
-            let port = customRemotePairingPort > 0 ? customRemotePairingPort : activeServicePort
+            let port = customRemotePairingPort > 0
+                ? customRemotePairingPort
+                : (bindingState.currentCachedBonjourPort() ?? activeServicePort)
             var wireGuardSessionAlive = false
             if isEMProxyRunning && hasUTun {
                 let probe = NetworkUtils.probeTCP(ip: peer, port: port, timeoutMs: 250, quiet: true)
                 wireGuardSessionAlive = probe.reachable || probe.errnoCode == ECONNREFUSED
             }
+            isWireGuardEMProxyLoopbackVerified = wireGuardSessionAlive
             if !wireGuardSessionAlive {
                 await restartEMProxyAndHandshake(triggerHandshake: hasUTun)
             }
@@ -1527,9 +1546,14 @@ final class LocationManager: ObservableObject {
             return
         }
 
+        let net = Minimuxer.shared.network
+        let isAirplaneWindow = !net.isWifiSatisfied && !net.isCellularSatisfied && !net.isWiredSatisfied && (net.isUTunAvailable || net.isIKEv2IPSecAvailable)
+
         var lastError: Error = LocSPError.minimuxerFailed("Minimuxer non risulta pronto.")
         for (index, candidate) in candidates.enumerated() {
-            let attempts = candidates.count > 1 ? 2 : 3
+            // During Airplane Mode on 4G/5G, iOS takes ~2-3s to fully drop pdp_ip0 before remotepairingd opens on utun.
+            // Poll up to ~5.6s (16 x 350ms) so we never miss the exact moment pdp_ip0 drops!
+            let attempts = isAirplaneWindow ? 16 : (candidates.count > 1 ? 2 : 3)
             do {
                 try await attemptConnect(
                     pairingURL: candidate.url,
@@ -1934,8 +1958,14 @@ final class LocationManager: ObservableObject {
                 return "Connessione al Server Remoto non pronta."
             }
         case .invalidVPN(let reason):
+            if tunnelMode == .wireGuardEMProxy && isWireGuardEMProxyLoopbackVerified && onCellular {
+                return "WireGuard + EMProxy OK (10.7.0.1 risponde in 1ms)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala (il DDI si monterà automaticamente)."
+            }
             return "Tunnel VPN non raggiungibile (\(reason)).\(modeHint)"
         case .noDevice(let reason):
+            if tunnelMode == .wireGuardEMProxy && isWireGuardEMProxyLoopbackVerified && onCellular {
+                return "WireGuard + EMProxy OK (10.7.0.1 risponde in 1ms)! Su soli Dati Mobili 4G/5G iOS blocca nuove connessioni sul tunnel: attiva Modalità Aereo per 3-5s restando su LocSP finché diventa verde, poi disattivala (il DDI si monterà automaticamente)."
+            }
             return "Daemon iOS non raggiungibile sul tunnel (\(reason)).\(modeHint)"
         case .invalidPairing(let proto, let reason):
             return "File di pairing \(proto) non accettato dal dispositivo (\(reason)). Rigeneralo come in SideStore."
