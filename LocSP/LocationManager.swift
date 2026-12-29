@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import UIKit
 import CoreLocation
 import Combine
@@ -178,26 +179,24 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
         }
     }
 
-    private static func isLoopbackAddress(_ ip: String) -> Bool {
+    private static func isUnusableBonjourAddress(_ ip: String) -> Bool {
         let lower = ip.lowercased()
         return lower == "::1"
             || lower.hasPrefix("127.")
-            || lower == "fe80::1"
-            || lower.hasPrefix("fe80::1%")
+            || lower.hasPrefix("169.254.")
+            || lower.hasPrefix("fe80:")
             || lower.hasSuffix("%lo0")
     }
 
     func updateDiscoveredBonjourServices(_ services: [DiscoveredBonjourService]) {
         var uniqueAddrs: [String] = []
         for svc in services {
-            for addr in svc.addresses where !Self.isLoopbackAddress(addr) && !uniqueAddrs.contains(addr) {
+            for addr in svc.addresses where !Self.isUnusableBonjourAddress(addr) && !uniqueAddrs.contains(addr) {
                 uniqueAddrs.append(addr)
             }
         }
         lock.withLock {
-            if !uniqueAddrs.isEmpty {
-                cachedBonjourAddresses = uniqueAddrs
-            }
+            cachedBonjourAddresses = uniqueAddrs
         }
     }
 
@@ -251,12 +250,14 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             } else {
                 let eff = effectiveOverridePeerIpLocked()
                 if !eff.isEmpty { hosts.append(eff) }
-                if let tp = tunnelPeerIp, !tp.isEmpty, !hosts.contains(tp) { hosts.append(tp) }
-                for defHost in ["10.7.0.1", "10.7.0.2"] where !hosts.contains(defHost) {
-                    hosts.append(defHost)
-                }
-                for bAddr in cachedBonjourAddresses where !hosts.contains(bAddr) {
-                    hosts.append(bAddr)
+                if tunnelMode != .wireGuardEMProxy {
+                    if let tp = tunnelPeerIp, !tp.isEmpty, !hosts.contains(tp) { hosts.append(tp) }
+                    for defHost in ["10.7.0.1", "10.7.0.2"] where !hosts.contains(defHost) {
+                        hosts.append(defHost)
+                    }
+                    for bAddr in cachedBonjourAddresses where !hosts.contains(bAddr) {
+                        hosts.append(bAddr)
+                    }
                 }
                 for lo in ["127.0.0.1", "::1"] where !hosts.contains(lo) {
                     hosts.append(lo)
@@ -275,26 +276,36 @@ private final class LocSPConnectionBindingState: @unchecked Sendable {
             return manualPort
         }
 
-        if recentEnough, let cached, cached > 0, cached != currentPort {
+        // Respect the 8s cache even when cached == currentPort so repeated probes
+        // don't trigger redundant 2-second Bonjour scans during Cellular -> Airplane transitions!
+        if recentEnough, let cached, cached > 0 {
             return cached
+        }
+
+        // Fast check: if currentPort is already listening locally on 127.0.0.1,
+        // remotepairingd hasn't moved ports — cache immediately without a 1.8s Bonjour scan!
+        if currentPort > 0 && NetworkUtils.testTCP(ip: "127.0.0.1", port: currentPort, timeoutMs: 120) {
+            lock.withLock {
+                lastBonjourLookupAt = Date()
+                cachedBonjourPort = currentPort
+            }
+            return currentPort
         }
 
         LocSPLogger.shared.log(.info, category: "Bonjour", "Porta \(currentPort) non raggiungibile: avvio ricerca dinamica _remotepairing._tcp. (come SideStore)...")
         let services = await BonjourPortDiscovery.discover(
             serviceType: MinimuxerConstants.remotePairingDaemonServiceType,
             domain: "local.",
-            timeoutSeconds: 1.8
+            timeoutSeconds: 1.5
         )
 
         var bonjourAddrs: [String] = []
         for svc in services {
-            for addr in svc.addresses where !Self.isLoopbackAddress(addr) && !bonjourAddrs.contains(addr) {
+            for addr in svc.addresses where !Self.isUnusableBonjourAddress(addr) && !bonjourAddrs.contains(addr) {
                 bonjourAddrs.append(addr)
             }
         }
-        if !bonjourAddrs.isEmpty {
-            lock.withLock { cachedBonjourAddresses = bonjourAddrs }
-        }
+        lock.withLock { cachedBonjourAddresses = bonjourAddrs }
 
         // Probe VPN peers + non-loopback Bonjour addresses first; use 127.0.0.1 ONLY to confirm
         // which dynamic port remotepairingd is listening on (never as a device endpoint IP).
@@ -471,6 +482,7 @@ final class LocationManager: ObservableObject {
     private var minimuxerStarted = false
     private var hasBoundConfig = false
     private var isRefreshingConnection = false
+    private var pendingNetworkRefresh = false
     private var userStoppedBuiltInVPN = false
     private var startedPairingProtocol: PairingProtocol = .unknown
     private var statusCancellable: AnyCancellable?
@@ -645,14 +657,24 @@ final class LocationManager: ObservableObject {
                         return
                     }
 
-                    // Case 2: Not connected yet — auto-reconnect after Airplane Mode ON or VPN toggle
-                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI && !self.isRefreshingConnection {
+                    // Case 2: Not connected yet — auto-reconnect immediately after Airplane Mode ON or VPN toggle
+                    if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isBusy && !self.isMountingDDI {
+                        if self.isRefreshingConnection {
+                            self.pendingNetworkRefresh = true
+                            return
+                        }
                         self.autoReconnectTask?.cancel()
+                        let isOfflineTunnelReady = !hasInternet && (net.isUTunAvailable || net.isIKEv2IPSecAvailable)
+                        let delayNs: UInt64 = isOfflineTunnelReady ? 250_000_000 : 400_000_000
                         self.autoReconnectTask = Task { [weak self] in
-                            try? await Task.sleep(nanoseconds: 650_000_000)
+                            try? await Task.sleep(nanoseconds: delayNs)
                             guard !Task.isCancelled, let self else { return }
-                            if self.hasAnyPairingFile && !self.connectionHealth.isReady && !self.isRefreshingConnection {
-                                await self.refreshConnectionStatus()
+                            if self.hasAnyPairingFile && !self.connectionHealth.isReady {
+                                if self.isRefreshingConnection {
+                                    self.pendingNetworkRefresh = true
+                                } else {
+                                    await self.refreshConnectionStatus(autoStartTunnel: false)
+                                }
                             }
                         }
                     }
@@ -913,11 +935,17 @@ final class LocationManager: ObservableObject {
     private func candidatePairingFiles() -> [(url: URL, protocolType: PairingProtocol)] {
         switch preferredProtocol {
         case .auto:
-            // Try RemotePairing first (SideStore default), then automatically fall back to Lockdown if present
-            var list: [(URL, PairingProtocol)] = []
-            if hasRemotePairingFile { list.append((remotePairingFileURL, .rppairing)) }
-            if hasLockdownPairingFile { list.append((lockdownPairingFileURL, .lockdown)) }
-            return list
+            // On iOS 17+, when RemotePairing is available in local VPN modes, ALWAYS stay on RemotePairing!
+            // Falling back to Lockdown (62078) over utun poisons Minimuxer's active protocol to .lockdown
+            // so subsequent Airplane Mode transitions probe 62078 instead of remotepairingd's port.
+            if hasRemotePairingFile {
+                if connectionMode == .remoteServer && hasLockdownPairingFile {
+                    return [(remotePairingFileURL, .rppairing), (lockdownPairingFileURL, .lockdown)]
+                }
+                return [(remotePairingFileURL, .rppairing)]
+            }
+            if hasLockdownPairingFile { return [(lockdownPairingFileURL, .lockdown)] }
+            return []
         case .rppairing:
             return hasRemotePairingFile ? [(remotePairingFileURL, .rppairing)] : []
         case .lockdown:
@@ -1468,13 +1496,19 @@ final class LocationManager: ObservableObject {
             }
         }
 
-        // Ensure SideStore EMProxy is freshly bound and WireGuard handshake is woken up when in WireGuard + EMProxy mode
+        // Ensure SideStore EMProxy is freshly bound and WireGuard handshake is woken up when in WireGuard + EMProxy mode.
+        // IMPORTANT: ECONNREFUSED(61) from 10.7.0.1 proves WireGuard <-> EMProxy Noise session is ALREADY LIVE!
+        // Do NOT stop/restart EMProxy on ECONNREFUSED, or we tear down the active WireGuard session right before Airplane Mode.
         if tunnelMode == .wireGuardEMProxy && !Minimuxer.shared.hasActiveTunnel {
             let hasUTun = Minimuxer.shared.network.isUTunAvailable
             let peer = bindingState.effectivePeerForHandshake()
             let port = customRemotePairingPort > 0 ? customRemotePairingPort : activeServicePort
-            let alreadyReachable = isEMProxyRunning && hasUTun && NetworkUtils.testTCP(ip: peer, port: port, timeoutMs: 250)
-            if !alreadyReachable {
+            var wireGuardSessionAlive = false
+            if isEMProxyRunning && hasUTun {
+                let probe = NetworkUtils.probeTCP(ip: peer, port: port, timeoutMs: 250, quiet: true)
+                wireGuardSessionAlive = probe.reachable || probe.errnoCode == ECONNREFUSED
+            }
+            if !wireGuardSessionAlive {
                 await restartEMProxyAndHandshake(triggerHandshake: hasUTun)
             }
         }
@@ -1495,7 +1529,7 @@ final class LocationManager: ObservableObject {
 
         var lastError: Error = LocSPError.minimuxerFailed("Minimuxer non risulta pronto.")
         for (index, candidate) in candidates.enumerated() {
-            let attempts = candidates.count > 1 ? 4 : 6
+            let attempts = candidates.count > 1 ? 2 : 3
             do {
                 try await attemptConnect(
                     pairingURL: candidate.url,
@@ -1520,9 +1554,22 @@ final class LocationManager: ObservableObject {
     }
 
     func refreshConnectionStatus(autoStartTunnel: Bool = false) async {
-        guard !isRefreshingConnection else { return }
+        guard !isRefreshingConnection else {
+            pendingNetworkRefresh = true
+            return
+        }
         isRefreshingConnection = true
-        defer { isRefreshingConnection = false }
+        pendingNetworkRefresh = false
+        defer {
+            isRefreshingConnection = false
+            if pendingNetworkRefresh && !connectionHealth.isReady && hasAnyPairingFile {
+                pendingNetworkRefresh = false
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    await self?.refreshConnectionStatus(autoStartTunnel: false)
+                }
+            }
+        }
 
         updateNetworkTransportLabel()
         guard hasAnyPairingFile else {

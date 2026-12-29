@@ -284,39 +284,45 @@ actor DeviceConnectionManager {
         return (nil, nil, false)
     }
 
-    private static func isLoopbackEndpoint(_ ip: String) -> Bool {
+    private static func isUnusableFallbackEndpoint(_ ip: String) -> Bool {
         let lower = ip.lowercased()
         return lower == "::1"
             || lower.hasPrefix("127.")
-            || lower == "fe80::1"
-            || lower.hasPrefix("fe80::1%")
+            || lower.hasPrefix("169.254.")
+            || lower.hasPrefix("fe80:")
             || lower.hasSuffix("%lo0")
     }
 
     private func resolveFallbackEndpoint(from interfaces: Set<NetInfo>) async -> String? {
+        // Collect all local self-IPs so we NEVER connect to our own interface IP
+        // (connecting to our own utun IP like 10.7.0.10 bypasses the VPN over kernel lo0,
+        // causing remotepairingd to silently drop attemptPairVerify!).
+        var localSelfIps = Set<String>()
+        for iface in interfaces {
+            for addr in iface.interfaceAddresses.v4 {
+                localSelfIps.insert(addr.host)
+            }
+            for addr6 in iface.interfaceAddresses.v6 {
+                localSelfIps.insert(addr6.lowercased())
+            }
+        }
+
         var candidates: [String] = []
         var seen = Set<String>()
         func add(_ ip: String?) {
             guard let ip = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !ip.isEmpty,
-                  !Self.isLoopbackEndpoint(ip),
+                  !Self.isUnusableFallbackEndpoint(ip),
+                  !localSelfIps.contains(ip),
+                  !localSelfIps.contains(ip.lowercased()),
                   !seen.contains(ip) else { return }
             seen.insert(ip)
             candidates.append(ip)
         }
 
-        // 1. Non-loopback Bonjour-resolved _remotepairing._tcp. IPv4/IPv6 addresses (e.g. LAN/Wi-Fi)
-        // NOTE: Loopback addresses (127.0.0.1, ::1, fe80::1%lo0) are intentionally excluded because
-        // iOS remotepairingd accepts TCP on loopback but silently drops attemptPairVerify!
+        // Only consider non-loopback, non-link-local, non-self Bonjour-resolved LAN/Wi-Fi addresses
         for ip in connectionConfigCache?.getExtraCandidateIps?() ?? [] {
             add(ip)
-        }
-
-        // 2. utun interface IPv4 itself (in case LocalDevVPN Device/Tunnel IP are reversed)
-        for tunnel in Self.resolveCandidateTunnels(from: interfaces) {
-            for addr in tunnel.interfaceAddresses.v4 {
-                add(addr.host)
-            }
         }
 
         for candidate in candidates {
